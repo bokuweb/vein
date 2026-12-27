@@ -1,0 +1,7 @@
+/// vein side of the frame benchmark; `bench/gpui` builds the same tree with gpui.
+Package {
+    name: "vein-bench"
+    src: "."
+    entry: "vein_bench.main"
+    deps: [Dep { name: "vein" }, Dep { name: "vein.mac", allow_ffi: true }]
+}

@@ -1,0 +1,198 @@
+/// Expected values follow CSS flexbox, which gpui gets from taffy.
+namespace vein
+
+@derive(Copy, Eq) enum Msg { A, B }
+
+fn at(f: Frame<Msg>, i: u64) -> (f32, f32, f32, f32) {
+    let b = f.tree.boxes[i]
+    (b.x, b.y, b.w, b.h)
+}
+
+fn draw(s: Style, body: (mut Frame<Msg>) -> ()) -> Frame<Msg> {
+    let f = Frame.new<Msg>()
+    f.begin(200.0, 100.0, 1.0)
+    f.el(s) { mut f => body(mut f) }
+    provide { TextSystem.Fixed } { f.finish() }
+    f
+}
+
+test "a row shares free space by grow, after gaps and padding" {
+    let f = draw(row().p(10.0).gap(10.0)) { mut f =>
+        f.leaf(div().w(30.0))
+        f.leaf(div().flex_1())
+        f.leaf(div().flex_1().grow(2.0))
+    }
+    assert at(f, 1) == (10.0, 10.0, 30.0, 80.0)
+    assert at(f, 2) == (50.0, 10.0, 43.333332, 80.0)
+    assert f.tree.boxes[3].w > 86.6 && f.tree.boxes[3].w < 86.7
+}
+
+test "shrinking is weighted by base size and stops at the content minimum" {
+    let f = draw(row()) { mut f =>
+        f.leaf(div().w(300.0))
+        f.leaf(div().w(100.0))
+    }
+    assert at(f, 1).2 == 150.0
+    assert at(f, 2).2 == 50.0
+    let g = draw(row()) { mut f =>
+        f.el(div().w(300.0)) { mut f => f.leaf(div().w(180.0)) }
+        f.leaf(div().w(100.0))
+    }
+    assert at(g, 1).2 == 180.0
+    assert at(g, 3).2 == 20.0
+}
+
+test "max width freezes a growing child and the rest take its share" {
+    let f = draw(row()) { mut f =>
+        f.leaf(div().flex_1().max_w(20.0))
+        f.leaf(div().flex_1())
+    }
+    assert at(f, 1).2 == 20.0
+    assert at(f, 2) == (20.0, 0.0, 180.0, 100.0)
+}
+
+test "when items hit both kinds of limit, only the side that overshoots more is settled first" {
+    // An even split of the 70 to spare is 85 and 35: 25 too much for one, 29 too little for the other.
+    let f = draw(div()) { mut f =>
+        f.el(col().h(120.0)) { mut f =>
+            f.leaf(div().h(50.0).grow(1.0).max_h(60.0))
+            f.leaf(div().flex_1().min_h(64.0))
+        }
+    }
+    assert at(f, 2).3 == 56.0
+    assert at(f, 3).3 == 64.0
+}
+
+test "cross alignment" {
+    let f = draw(row().items_center()) { mut f =>
+        f.leaf(div().w(10.0).h(20.0))
+        f.leaf(div().w(10.0).h(20.0).self_align(.End))
+        f.leaf(div().w(10.0).self_align(.Stretch))
+    }
+    assert at(f, 1).1 == 40.0
+    assert at(f, 2).1 == 80.0
+    assert at(f, 3).3 == 100.0
+}
+
+test "justify" {
+    let f = draw(row().justify_between()) { mut f =>
+        f.leaf(div().w(10.0))
+        f.leaf(div().w(10.0))
+        f.leaf(div().w(10.0))
+    }
+    assert at(f, 2).0 == 95.0
+    assert at(f, 3).0 == 190.0
+    let g = draw(col().justify_center()) { mut f => f.leaf(div().h(20.0)) }
+    assert at(g, 1) == (0.0, 40.0, 200.0, 20.0)
+}
+
+test "a column hugs its content and grows inside a definite height" {
+    let f = draw(col()) { mut f =>
+        f.el(col().p(5.0).gap(2.0)) { mut f =>
+            f.leaf(div().h(10.0))
+            f.leaf(div().h(10.0))
+        }
+        f.leaf(div().flex_1())
+    }
+    assert at(f, 1).3 == 32.0
+    assert at(f, 3).1 == 17.0
+    assert at(f, 4) == (0.0, 32.0, 200.0, 68.0)
+}
+
+test "block children overflow rather than shrink" {
+    let f = draw(div()) { mut f =>
+        f.leaf(div().h(80.0))
+        f.leaf(div().h(80.0))
+    }
+    assert at(f, 2) == (0.0, 80.0, 200.0, 80.0)
+}
+
+test "absolute children use their insets and leave the flow alone" {
+    let f = draw(row().border(1.0, rgb(0xffffff))) { mut f =>
+        f.leaf(div().absolute().right(5.0).bottom(5.0).size(10.0))
+        f.leaf(div().absolute().left(5.0).right(5.0).top(0.0).h(3.0))
+        f.leaf(div().w(7.0))
+    }
+    assert at(f, 1) == (184.0, 84.0, 10.0, 10.0)
+    assert at(f, 2) == (6.0, 1.0, 188.0, 3.0)
+    assert at(f, 3).0 == 1.0
+}
+
+test "text wraps at spaces, and its height follows" {
+    // 10px text: 5px a glyph. "aaaa bbbb cccc" is 70px on one line.
+    let f = draw(col().items_start().text_size(10.0).line_height(12.0)) { mut f =>
+        f.text("aaaa bbbb cccc")
+        f.el(div().w(48.0)) { mut f => f.text("aaaa bbbb cccc") }
+        f.text("x\ny")
+    }
+    assert at(f, 1) == (0.0, 0.0, 70.0, 12.0)
+    assert at(f, 3) == (0.0, 12.0, 48.0, 24.0)
+    assert f.tree.boxes[4].h == 24.0
+}
+
+test "clicks reach the innermost handler, only when pressed and released on it" {
+    let f = draw(row()) { mut f =>
+        f.on_click(.A)
+        f.el(div().w(50.0)) { mut f =>
+            f.on_click(.B)
+            f.leaf(div().size(10.0))
+        }
+    }
+    f.pointer_down(5.0, 5.0)
+    assert f.pointer_up(40.0, 90.0) == .Some(.B)
+    f.pointer_down(5.0, 5.0)
+    assert f.pointer_up(60.0, 5.0) == .None
+    f.pointer_down(100.0, 5.0)
+    assert f.pointer_up(60.0, 5.0) == .Some(.A)
+}
+
+fn list(mut f: Frame<Msg>, mut built: u64) {
+    f.begin(200.0, 100.0, 1.0)
+    f.el(col()) { mut f =>
+        f.uniform_list(div().flex_1().scroll_y(1), 1000, 10.0) { mut f, _i => f.leaf(div().size(1.0)) }
+    }
+    built = f.tree.nodes.len()
+    provide { TextSystem.Fixed } { f.finish() }
+}
+
+test "a uniform list builds only what's in view, and scrolls within its content" {
+    let f = Frame.new<Msg>()
+    let built: u64 = 0
+    list(mut f, mut built)
+    assert built < 40
+    assert f.wheel(5.0, 5.0, 55.0)
+    list(mut f, mut built)
+    // Rows 5 to 15 after the spacer, the first one half scrolled off.
+    assert at(f, 3) == (0.0, -5.0, 200.0, 10.0)
+    assert f.wheel(5.0, 5.0, 1.0e9)
+    assert f.tree.scroll_y(1) == 9900.0
+    assert !f.wheel(5.0, 5.0, 1.0)
+}
+
+test "painting clips to overflow_hidden and highlights hover" {
+    let f = Frame.new<Msg>()
+    f.pointer_down(5.0, 5.0)
+    f.begin(200.0, 100.0, 2.0)
+    f.el(row().bg(rgb(0x111111))) { mut f =>
+        f.el(div().size(20.0).overflow_hidden().hover_bg(rgb(0x222222))) { mut f =>
+            f.leaf(div().size(50.0).bg(rgb(0x333333)))
+            f.leaf(div().size(50.0).bg(rgb(0x444444)))
+        }
+    }
+    provide { TextSystem.Fixed } { f.finish() }
+    // The second leaf is wholly outside the clip.
+    assert f.scene.insts.len() == 3
+    assert f.scene.insts[1].color == 0x222222ffu32
+    assert std.simd.f32x4.to_array(f.scene.insts[2].clip) == [0.0, 0.0, 40.0, 40.0]
+    assert std.mem.size_of<Inst>() == 64
+}
+
+test "a warm frame doesn't allocate" {
+    let f = Frame.new<Msg>()
+    let built: u64 = 0
+    list(mut f, mut built)
+    list(mut f, mut built)
+    let before = std.perf.heap_allocs()
+    list(mut f, mut built)
+    assert std.perf.heap_allocs() == before
+}

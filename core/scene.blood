@@ -1,0 +1,146 @@
+/// Painting. Every primitive is the same 64-byte instance, appended in paint order, so the host
+/// draws a frame with one instanced call. gpui instead keeps a type per primitive, which means
+/// ordering overlaps through a spatial tree, sorting, and splitting the frame into batches.
+namespace vein
+
+pub const KIND_QUAD: u32 = 0
+pub const KIND_SHADOW: u32 = 1
+pub const KIND_GLYPH: u32 = 2
+pub const KIND_EMOJI: u32 = 3
+
+@repr(C, nopad) @derive(Copy)
+pub struct Inst {
+    /// x, y, w, h in device pixels.
+    rect: simd<f32, 4>
+    /// x0, y0, x1, y1 in device pixels.
+    clip: simd<f32, 4>
+    /// The glyph's x, y, w, h in the atlas.
+    uv: [u16; 4]
+    color: u32
+    border_color: u32
+    kind: u32
+    radius: f32
+    border: f32
+    blur: f32
+}
+
+@derive(Copy)
+pub struct Clip { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+@inline
+pub fn Clip.has(c: Clip, x: f32, y: f32) -> bool { x >= c.x0 && x < c.x1 && y >= c.y0 && y < c.y1 }
+
+pub struct Scene {
+    insts: Vec<Inst>
+    clips: Vec<Clip>
+}
+
+pub fn Scene.new() -> Scene { Scene { insts: [], clips: [] } }
+
+@inline
+fn vec4(a: f32, b: f32, c: f32, d: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([a, b, c, d]) }
+
+/// Works out every node's clip, and returns the topmost node under the point (`NONE` if none is).
+pub fn Scene.hit(mut sc: Scene, mut t: Tree, w: f32, h: f32, mx: f32, my: f32) -> u32 {
+    sc.clips.clear()
+    sc.clips.push(Clip { x0: 0.0, y0: 0.0, x1: w, y1: h })
+    let hit = NONE
+    for i in 0..t.nodes.len() {
+        let node = t.nodes[i]
+        let clip = if node.parent == NONE { 0u32 } else { t.nodes[node.parent.to_u64()].inner }
+        let b = t.boxes[i]
+        let c = sc.clips[clip.to_u64()]
+        let inner = clip
+        if t.styles[i].clip {
+            inner = sc.clips.len().to_u32()
+            let e = t.styles[i].border
+            sc.clips.push(Clip {
+                x0: fmax(c.x0, b.x + e), y0: fmax(c.y0, b.y + e)
+                x1: fmin(c.x1, b.x + b.w - e), y1: fmin(c.y1, b.y + b.h - e)
+            })
+        }
+        t.nodes[i].clip = clip
+        t.nodes[i].inner = inner
+        if mx >= b.x && my >= b.y && mx < b.x + b.w && my < b.y + b.h && c.has(mx, my) { hit = i.to_u32() }
+    }
+    hit
+}
+
+@inline
+fn snap(v: f32) -> f32 { (v + 0.5).floor() }
+
+/// Appends the frame's instances in paint order. `hover` is `hit`'s answer: that node and its
+/// ancestors use their `hover_bg`.
+pub fn Scene.paint(mut sc: Scene, t: Tree, runs: Runs, scale: f32, hover: u32) {
+    sc.insts.clear()
+    let i: u64 = 0
+    let n = t.nodes.len()
+    while i < n {
+        let node = t.nodes[i]
+        let c = sc.clips[node.clip.to_u64()]
+        // Nothing under an empty clip can show.
+        if c.x1 <= c.x0 || c.y1 <= c.y0 {
+            i = node.end.to_u64()
+            continue
+        }
+        let b = t.boxes[i]
+        let s = t.styles[i]
+        let x0 = snap(b.x * scale)
+        let y0 = snap(b.y * scale)
+        let x1 = snap((b.x + b.w) * scale)
+        let y1 = snap((b.y + b.h) * scale)
+        let clip = vec4(c.x0 * scale, c.y0 * scale, c.x1 * scale, c.y1 * scale)
+        if !s.shadow.color.is_clear() {
+            let grow = s.shadow.blur * scale
+            let dy = s.shadow.dy * scale
+            sc.insts.push(Inst {
+                rect: vec4(x0 - grow, y0 - grow + dy, x1 - x0 + 2.0 * grow, y1 - y0 + 2.0 * grow)
+                clip, uv: [0, 0, 0, 0], color: s.shadow.color.rgba, border_color: 0, kind: KIND_SHADOW
+                radius: s.radius * scale, border: 0.0, blur: grow
+            })
+        }
+        let hovered = !s.hover_bg.is_clear() && hover != NONE && hover.to_u64() >= i && hover < node.end
+        let bg = if hovered { s.hover_bg } else { s.bg }
+        let edged = s.border > 0.0 && !s.border_color.is_clear()
+        if (!bg.is_clear() || edged) && x1 > x0 && y1 > y0
+            && b.x < c.x1 && b.x + b.w > c.x0 && b.y < c.y1 && b.y + b.h > c.y0 {
+            let short = fmin(x1 - x0, y1 - y0)
+            sc.insts.push(Inst {
+                rect: vec4(x0, y0, x1 - x0, y1 - y0)
+                clip, uv: [0, 0, 0, 0], color: bg.rgba, border_color: s.border_color.rgba, kind: KIND_QUAD
+                radius: fmin(s.radius * scale, short * 0.5)
+                border: if edged { fmax(snap(s.border * scale), 1.0) } else { 0.0 }, blur: 0.0
+            })
+        }
+        if node.text != NONE && b.y < c.y1 && b.y + b.h > c.y0 {
+            sc.text(t.texts[node.text.to_u64()], runs, s, b, clip, scale)
+        }
+        i += 1
+    }
+}
+
+fn Scene.text(mut sc: Scene, leaf: TextLeaf, runs: Runs, s: Style, b: LBox, clip: simd<f32, 4>, scale: f32) {
+    let run = runs.runs[leaf.run.to_u64()]
+    let lh = line_height(s.text) * scale
+    let left = snap((b.x + s.pad.l + s.border) * scale)
+    let top = (b.y + s.pad.t + s.border) * scale + (lh - run.ascent - run.descent) * 0.5 + run.ascent
+    let room = (b.w - hpad(s)) * scale + 0.01
+    let at: u32 = 0
+    for line in 0..leaf.lines {
+        let end = if leaf.lines == 1 { run.count } else { runs.line_end(run, at, room) }
+        if at >= run.count { return }
+        let base = run.glyphs.to_u64()
+        // Moving a line by whole pixels keeps the subpixel positions its glyphs were drawn at.
+        let ox = left - (if at == 0 { 0.0f32 } else { runs.glyphs[base + at.to_u64()].x.floor() })
+        let oy = snap(top + line.to_f32() * lh)
+        for g in runs.glyphs[base + at.to_u64()..base + end.to_u64()] {
+            if g.kind == NONE { continue }
+            sc.insts.push(Inst {
+                rect: vec4(ox + g.left, oy + g.top, g.w, g.h)
+                clip, uv: g.uv, color: s.text.color.rgba, border_color: 0, kind: g.kind
+                radius: 0.0, border: 0.0, blur: 0.0
+            })
+        }
+        at = end
+    }
+}

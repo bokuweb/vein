@@ -1,0 +1,7 @@
+/// A small app that uses what vein has: `blood build vein_demo.main -o target/vein-demo`.
+Package {
+    name: "vein-demo"
+    src: "."
+    entry: "vein_demo.main"
+    deps: [Dep { name: "vein" }, Dep { name: "vein.mac", allow_ffi: true }]
+}

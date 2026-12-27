@@ -1,0 +1,71 @@
+/// A counter next to a list of 100,000 rows. Rows can be scrolled, hovered and selected.
+namespace vein_demo
+
+@derive(Copy, Eq)
+enum Msg { Add(i64), Select(u64) }
+
+struct State { count: i64, selected: Option<u64> }
+
+const ROWS: u64 = 100000
+const LIST: u64 = 1
+const INK: u32 = 0xd7dae0
+const DIM: u32 = 0x8b93a1
+
+fn button(mut f: vein.Frame<Msg>, label: str, move msg: Msg) {
+    let s = vein.row().flex_1().h(32.0).items_center().justify_center().rounded(6.0)
+        .bg(vein.rgb(0x3a4150)).hover_bg(vein.rgb(0x4b5468))
+    f.el(s) { mut f =>
+        f.on_click(msg)
+        f.text(label)
+    }
+}
+
+fn side(s: State, mut f: vein.Frame<Msg>) {
+    f.el(vein.col().w(220.0).flex_none().gap(12.0).p(16.0).bg(vein.rgb(0x21252b))) { mut f =>
+        f.el(vein.div().text_size(20.0).line_height(28.0).weight(700)) { mut f => f.text("vein") }
+        f.el(vein.div().text_color(vein.rgb(DIM))) { mut f =>
+            f.text("Text wraps to the width it is given, so this paragraph takes several lines. 日本語も表示できます 🎉")
+        }
+        f.el(vein.row().justify_center().text_size(36.0).line_height(48.0)) { mut f => f.text("${s.count}") }
+        f.el(vein.row().gap(8.0)) { mut f =>
+            button(mut f, "−", .Add(-1))
+            button(mut f, "+", .Add(1))
+        }
+    }
+}
+
+fn item(s: State, mut f: vein.Frame<Msg>, i: u64) {
+    let on = if s.selected is .Some(k) { k == i } else { false }
+    let bg = if on { 0x2f5f9e } else if i % 2 == 0 { 0x282c34 } else { 0x2c313a }
+    let r = vein.row().h(28.0).items_center().gap(8.0).px(12.0).bg(vein.rgb(bg))
+    f.el(if on { r } else { r.hover_bg(vein.rgb(0x3a4150)) }) { mut f =>
+        f.on_click(.Select(i))
+        f.leaf(vein.div().size(10.0).flex_none().rounded(5.0).bg(vein.rgb(if i % 3 == 0 { 0x98c379 } else { 0x61afef })))
+        f.el(vein.div().flex_1()) { mut f => f.text("Row $i") }
+        f.el(vein.div().text_color(vein.rgb(DIM))) { mut f => f.text(if on { "selected" } else { "" }) }
+    }
+}
+
+fn draw(s: State, mut f: vein.Frame<Msg>) {
+    f.el(vein.row().size_full().bg(vein.rgb(0x282c34)).text_size(13.0).line_height(20.0).text_color(vein.rgb(INK))) { mut f =>
+        side(s, mut f)
+        f.uniform_list(vein.col().flex_1().scroll_y(LIST), ROWS, 28.0) { mut f, i => item(s, mut f, i) }
+    }
+}
+
+fn on(mut s: State, move m: Msg) {
+    match m {
+        .Add(n) => s.count += n,
+        .Select(i) => s.selected = if s.selected is .Some(k) && k == i { .None } else { .Some(i) },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, vein.mac.Host, vein.mac.CoreText } {
+        let state = State { count: 0, selected: .None }
+        let args = std.os.args()
+        // `vein-demo out.png` draws one frame to a file, with no window.
+        if args.len() > 0 { return if vein.mac.snapshot<State, Msg>(args[0], 800.0, 560.0, 2.0, state, draw) { 0 } else { 1 } }
+        vein.mac.run<State, Msg>("vein demo", 800.0, 560.0, state, draw, on)
+    }
+}

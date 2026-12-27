@@ -1,0 +1,148 @@
+/// Colors, lengths and the fluent `Style` builder: `vein.row().gap(4.0).bg(vein.rgb(0x282c34))`.
+namespace vein
+
+/// An sRGB color packed as `0xRRGGBBAA`, so an instance carries it in 4 bytes.
+@derive(Copy, Eq, Show)
+pub struct Color { rgba: u32 = 0 }
+
+@inline
+pub fn rgb(hex: u32) -> Color { Color { rgba: (hex << 8) | 0xffu32 } }
+
+@inline
+pub fn rgba(hex: u32) -> Color { Color { rgba: hex } }
+
+@inline
+pub fn Color.is_clear(c: Color) -> bool { c.rgba & 0xffu32 == 0u32 }
+
+/// Scales the alpha channel by `k`, clamped to `0..1`.
+pub fn Color.fade(c: Color, k: f32) -> Color {
+    let a = (c.rgba & 0xffu32).to_f32() * std.num.clamp(k, 0.0f32, 1.0f32) + 0.5f32
+    Color { rgba: (c.rgba & 0xffffff00u32) | a.to_u32() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Len {
+    Auto
+    /// Logical pixels.
+    Px(f32)
+    /// A fraction of the parent's content box: `1.0` is all of it.
+    Frac(f32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dir {
+    Row
+    Col
+    /// Like `Col`, but children never grow or shrink: CSS block flow without margin collapsing.
+    Block
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { Stretch, Start, Center, End }
+
+@derive(Copy, Eq, Show)
+pub enum Justify { Start, Center, End, Between, Around, Evenly }
+
+@derive(Copy, Eq, Show)
+pub struct Edges { l: f32 = 0.0, t: f32 = 0.0, r: f32 = 0.0, b: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Shadow { color: Color = Color {}, blur: f32 = 0.0, dy: f32 = 0.0 }
+
+/// Text properties. An unset field (`0`) inherits from the nearest ancestor that sets it.
+@derive(Copy, Eq, Show)
+pub struct TextStyle { size: f32 = 0.0, line_height: f32 = 0.0, color: Color = Color {}, weight: u32 = 0 }
+
+/// Everything an element says about its box. Sizes are border-box, as in gpui.
+@derive(Copy)
+pub struct Style {
+    dir: Dir = .Block
+    align: Align = .Stretch
+    align_self: Option<Align> = .None
+    justify: Justify = .Start
+    absolute: bool = false
+    clip: bool = false
+    /// Non-zero makes this a vertical scroll container whose offset is kept under this id.
+    scroll: u64 = 0
+    w: Len = .Auto
+    h: Len = .Auto
+    min_w: f32 = -1.0
+    min_h: f32 = -1.0
+    max_w: f32 = 1.0e30
+    max_h: f32 = 1.0e30
+    basis: Len = .Auto
+    grow: f32 = 0.0
+    shrink: f32 = 1.0
+    gap: f32 = 0.0
+    pad: Edges = Edges {}
+    margin: Edges = Edges {}
+    /// Offsets of an `absolute` element from its parent's padding box.
+    left: Len = .Auto
+    top: Len = .Auto
+    right: Len = .Auto
+    bottom: Len = .Auto
+    radius: f32 = 0.0
+    border: f32 = 0.0
+    bg: Color = Color {}
+    hover_bg: Color = Color {}
+    border_color: Color = Color {}
+    shadow: Shadow = Shadow {}
+    text: TextStyle = TextStyle {}
+}
+
+/// A block box, gpui's default: children stack downwards at their own height.
+@inline
+pub fn div() -> Style { Style {} }
+
+@inline
+pub fn row() -> Style { Style { dir: .Row } }
+
+@inline
+pub fn col() -> Style { Style { dir: .Col } }
+
+@inline pub fn Style.w(move s: Style, v: f32) -> Style { s.w = .Px(v); s }
+@inline pub fn Style.h(move s: Style, v: f32) -> Style { s.h = .Px(v); s }
+@inline pub fn Style.w_frac(move s: Style, v: f32) -> Style { s.w = .Frac(v); s }
+@inline pub fn Style.h_frac(move s: Style, v: f32) -> Style { s.h = .Frac(v); s }
+@inline pub fn Style.size(move s: Style, v: f32) -> Style { s.w = .Px(v); s.h = .Px(v); s }
+@inline pub fn Style.size_full(move s: Style) -> Style { s.w = .Frac(1.0); s.h = .Frac(1.0); s }
+@inline pub fn Style.min_w(move s: Style, v: f32) -> Style { s.min_w = v; s }
+@inline pub fn Style.min_h(move s: Style, v: f32) -> Style { s.min_h = v; s }
+@inline pub fn Style.max_w(move s: Style, v: f32) -> Style { s.max_w = v; s }
+@inline pub fn Style.max_h(move s: Style, v: f32) -> Style { s.max_h = v; s }
+/// `flex: 1 1 0`: shares the free space, ignoring content size.
+@inline pub fn Style.flex_1(move s: Style) -> Style { s.grow = 1.0; s.shrink = 1.0; s.basis = .Px(0.0); s }
+@inline pub fn Style.flex_none(move s: Style) -> Style { s.grow = 0.0; s.shrink = 0.0; s }
+@inline pub fn Style.grow(move s: Style, v: f32) -> Style { s.grow = v; s }
+@inline pub fn Style.shrink(move s: Style, v: f32) -> Style { s.shrink = v; s }
+@inline pub fn Style.gap(move s: Style, v: f32) -> Style { s.gap = v; s }
+@inline pub fn Style.p(move s: Style, v: f32) -> Style { s.pad = Edges { l: v, t: v, r: v, b: v }; s }
+@inline pub fn Style.px(move s: Style, v: f32) -> Style { s.pad.l = v; s.pad.r = v; s }
+@inline pub fn Style.py(move s: Style, v: f32) -> Style { s.pad.t = v; s.pad.b = v; s }
+@inline pub fn Style.m(move s: Style, v: f32) -> Style { s.margin = Edges { l: v, t: v, r: v, b: v }; s }
+@inline pub fn Style.mx(move s: Style, v: f32) -> Style { s.margin.l = v; s.margin.r = v; s }
+@inline pub fn Style.my(move s: Style, v: f32) -> Style { s.margin.t = v; s.margin.b = v; s }
+@inline pub fn Style.items_start(move s: Style) -> Style { s.align = .Start; s }
+@inline pub fn Style.items_center(move s: Style) -> Style { s.align = .Center; s }
+@inline pub fn Style.items_end(move s: Style) -> Style { s.align = .End; s }
+@inline pub fn Style.self_align(move s: Style, a: Align) -> Style { s.align_self = .Some(a); s }
+@inline pub fn Style.justify(move s: Style, j: Justify) -> Style { s.justify = j; s }
+@inline pub fn Style.justify_center(move s: Style) -> Style { s.justify = .Center; s }
+@inline pub fn Style.justify_between(move s: Style) -> Style { s.justify = .Between; s }
+@inline pub fn Style.absolute(move s: Style) -> Style { s.absolute = true; s }
+@inline pub fn Style.left(move s: Style, v: f32) -> Style { s.left = .Px(v); s }
+@inline pub fn Style.top(move s: Style, v: f32) -> Style { s.top = .Px(v); s }
+@inline pub fn Style.right(move s: Style, v: f32) -> Style { s.right = .Px(v); s }
+@inline pub fn Style.bottom(move s: Style, v: f32) -> Style { s.bottom = .Px(v); s }
+@inline pub fn Style.overflow_hidden(move s: Style) -> Style { s.clip = true; s }
+/// Scrolls vertically. `id` must be non-zero and unique in the window.
+@inline pub fn Style.scroll_y(move s: Style, id: u64) -> Style { s.scroll = id; s.clip = true; s }
+@inline pub fn Style.rounded(move s: Style, v: f32) -> Style { s.radius = v; s }
+@inline pub fn Style.border(move s: Style, w: f32, c: Color) -> Style { s.border = w; s.border_color = c; s }
+@inline pub fn Style.bg(move s: Style, c: Color) -> Style { s.bg = c; s }
+@inline pub fn Style.hover_bg(move s: Style, c: Color) -> Style { s.hover_bg = c; s }
+@inline pub fn Style.shadow(move s: Style, blur: f32, dy: f32, c: Color) -> Style { s.shadow = Shadow { color: c, blur, dy }; s }
+@inline pub fn Style.text_size(move s: Style, v: f32) -> Style { s.text.size = v; s }
+@inline pub fn Style.line_height(move s: Style, v: f32) -> Style { s.text.line_height = v; s }
+@inline pub fn Style.text_color(move s: Style, c: Color) -> Style { s.text.color = c; s }
+@inline pub fn Style.weight(move s: Style, w: u32) -> Style { s.text.weight = w; s }

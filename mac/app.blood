@@ -1,0 +1,64 @@
+/// The app loop: `draw` rebuilds the element tree whenever something changed, `on` handles messages.
+namespace vein.mac
+
+/// Sends the atlas rows that changed since the last upload.
+pub fn upload<Msg>(mut f: vein.Frame<Msg>) needs { Host } {
+    if f.runs.mono.dirty_to > f.runs.mono.dirty_from {
+        Host.atlas(0, f.runs.mono.px, f.runs.mono.dirty_from, f.runs.mono.dirty_to)
+        f.runs.mono.dirty_from = 0
+        f.runs.mono.dirty_to = 0
+    }
+    if f.runs.color.dirty_to > f.runs.color.dirty_from {
+        Host.atlas(1, f.runs.color.px, f.runs.color.dirty_from, f.runs.color.dirty_to)
+        f.runs.color.dirty_from = 0
+        f.runs.color.dirty_to = 0
+    }
+}
+
+/// Opens a window and runs until it's closed. Returns 0, or 2 if there's no window or GPU.
+pub fn run<S, Msg: std.Clone + std.Storable>(
+    title: str, w: f32, h: f32, move state: S
+    draw: (S, mut vein.Frame<Msg>) -> (), on: (mut S, move Msg) -> () from {}
+) -> u8 needs { Host, vein.TextSystem } {
+    if Host.open(w, h, title) == 0 { return 2 }
+    let f = vein.Frame.new<Msg>()
+    let size: [f32; 3] = [w, h, 1.0]
+    let events = Vec.filled<Event>(64, Event { kind: 0, mods: 0, x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, code: 0, pad: 0 })
+    let dirty = true
+    while true {
+        let n = Host.poll(mut events, if dirty { 0 } else { 1000 })
+        for i in 0..n.to_u64() {
+            let e = events[i]
+            if e.kind == EV_CLOSE { return 0 }
+            if e.kind == EV_DOWN { f.pointer_down(e.x, e.y) }
+            if e.kind == EV_UP && f.pointer_up(e.x, e.y) is .Some(msg) { on(mut state, msg.clone()) }
+            if e.kind == EV_MOVE {
+                f.pointer.x = e.x
+                f.pointer.y = e.y
+            }
+            if e.kind == EV_WHEEL { let _ = f.wheel(e.x, e.y, e.dy) }
+            dirty = true
+        }
+        if !dirty { continue }
+        Host.size(mut size)
+        f.begin(size[0], size[1], size[2])
+        draw(state, mut f)
+        f.finish()
+        upload(mut f)
+        let shown = Host.present(f.scene.insts) == 1
+        // A full atlas leaves glyphs out, so draw again with a fresh one.
+        dirty = f.runs.full || !shown
+    }
+    0
+}
+
+/// Renders one frame offscreen to a PNG at `path`, with no window.
+pub fn snapshot<S, Msg: std.Storable>(path: str, w: f32, h: f32, scale: f32, state: S, draw: (S, mut vein.Frame<Msg>) -> ()) -> bool needs { Host, vein.TextSystem } {
+    if Host.open_headless() == 0 { return false }
+    let f = vein.Frame.new<Msg>()
+    f.begin(w, h, scale)
+    draw(state, mut f)
+    f.finish()
+    upload(mut f)
+    Host.render(f.scene.insts, (w * scale).to_u32(), (h * scale).to_u32(), path) > 0
+}

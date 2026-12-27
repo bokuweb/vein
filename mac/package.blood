@@ -1,0 +1,15 @@
+/// `vein.mac`: windows, input, CoreText and Metal for `vein`. `host.m` is a thin shim: it decides
+/// nothing about layout, caching or draw order.
+Package {
+    name: "vein.mac"
+    src: "."
+    deps: [Dep { name: "vein" }]
+    ffi: .Some { value: Ffi {
+        symbols: ["vein_*"]
+        macos: Link {
+            c_sources: ["host.m"]
+            c_flags: ["-fobjc-arc", "-O2"]
+            frameworks: ["AppKit", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers"]
+        }
+    } }
+}

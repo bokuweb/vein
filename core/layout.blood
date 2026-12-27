@@ -1,0 +1,545 @@
+/// Flexbox in four linear passes over the pre-order arrays, with no recursion and no measuring twice:
+///   1. up:   max-content and min-content widths
+///   2. down: final widths
+///   3. up:   content heights (text wraps to its final width here)
+///   4. down: final heights and positions
+/// Sizing follows taffy, which gpui uses, where that differs from CSS: a hugging row in a definite
+/// space sums its children's flex bases, so a `flex_1` child adds nothing. `bench/parity.sh` checks
+/// random trees against gpui.
+/// Not supported yet: wrapping rows, grid, baseline alignment, aspect ratio, reverse directions.
+namespace vein
+
+@inline
+fn hpad(s: Style) -> f32 { s.pad.l + s.pad.r + 2.0 * s.border }
+@inline
+fn vpad(s: Style) -> f32 { s.pad.t + s.pad.b + 2.0 * s.border }
+@inline
+fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline
+fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+/// Size limits as CSS applies them: a border box never gets smaller than its padding and border.
+@inline
+fn limit_w(v: f32, s: Style) -> f32 { limit(v, fmax(s.min_w, hpad(s)), s.max_w) }
+@inline
+fn limit_h(v: f32, s: Style) -> f32 { limit(v, fmax(s.min_h, vpad(s)), s.max_h) }
+/// In a block, the set size of a child that has children may cut into its padding, as in taffy.
+@inline
+fn set_in_block(parent: Dir, size: Len, leaf: bool) -> bool { parent is .Block && !leaf && !is_auto(size) }
+/// A size given to a box by its parent. As in taffy, only some boxes then insist on their padding.
+@inline
+fn at_least_pad(v: f32, pad: f32, insists: bool) -> f32 { fmax(v, if insists { pad } else { 0.0f32 }) }
+/// Whether node `i` insists on its vertical padding: all but columns with children do.
+@inline
+fn own_floor(t: Tree, i: u64) -> bool { t.nodes[i].end.to_u64() == i + 1 || !(t.styles[i].dir is .Col) }
+/// Whether node `i` insists on its horizontal padding: all but rows with children do.
+@inline
+fn own_floor_w(t: Tree, i: u64) -> bool { t.nodes[i].end.to_u64() == i + 1 || !(t.styles[i].dir is .Row) }
+/// As CSS does, the minimum wins over the maximum.
+@inline
+fn limit(v: f32, lo: f32, hi: f32) -> f32 { fmax(fmin(v, hi), lo) }
+
+@inline
+fn length(l: Len, of: f32, auto: f32) -> f32 {
+    match l {
+        .Auto => auto,
+        .Px(v) => v,
+        .Frac(f) => f * of,
+    }
+}
+
+@inline
+fn is_auto(l: Len) -> bool { if l is .Auto { true } else { false } }
+
+/// Lays the tree out in a `w` by `h` viewport. The root element fills it.
+pub fn Tree.layout(mut t: Tree, runs: Runs, w: f32, h: f32) {
+    if t.nodes.len() == 0 { return }
+    widths_up(mut t, runs)
+    t.boxes[0].w = w
+    widths_down(mut t)
+    heights_up(mut t, runs)
+    t.boxes[0].h = h
+    t.boxes[0].definite = true
+    place_down(mut t)
+}
+
+/// One axis of a flex item, for sizing its container.
+@derive(Copy)
+struct Item {
+    /// Its own size in the mode being computed, within its limits.
+    content: f32
+    size: Len
+    basis: Len
+    min: f32
+    max: f32
+    auto_min: f32
+    pad: f32
+    margin: f32
+    grow: f32
+    shrink: f32
+    clip: bool
+}
+
+/// The item's flex base size.
+@inline
+fn Item.base(m: Item) -> f32 {
+    let v = match m.basis {
+        .Px(v) => v,
+        .Frac(_) => m.content,
+        .Auto => if m.size is .Px(v) { v } else { m.content },
+    }
+    fmax(v, m.pad)
+}
+
+/// The least the item shrinks to.
+@inline
+fn Item.floor(m: Item) -> f32 {
+    if m.min >= 0.0 { return m.min }
+    if m.clip { return 0.0 }
+    let least = fmin(m.auto_min, m.max)
+    fmax(if m.size is .Px(v) { fmin(least, v) } else { least }, m.pad)
+}
+
+/// What the item adds to a container hugging it within a definite space.
+@inline
+fn Item.snug(m: Item) -> f32 { fmax(fmax(m.base(), m.min) + m.margin, m.pad) }
+
+/// What the item adds, margins included, to its container's max-content or min-content main size.
+/// This is taffy's `determine_container_main_size`, down to clamping the size with its margins.
+@inline
+fn Item.contribution(m: Item, row: bool) -> f32 {
+    let base = m.base()
+    let pref: f32 = if m.size is .Px(v) { v } else { -1.0 }
+    let anchor = if row { fmax(base, pref) } else { base }
+    let floor = m.floor()
+    let least = if m.shrink == 0.0 { fmax(floor, anchor) } else { floor }
+    let most = if m.grow == 0.0 { fmin(m.max, anchor) } else { m.max }
+    if pref >= 0.0 && (most <= least || most <= pref) { return fmax(fmin(pref, most), least) + m.margin }
+    if most <= least { return least + m.margin }
+    if m.clip { return base + m.margin }
+    let inner = if pref >= 0.0 { fmax(pref, m.pad) } else { m.content }
+    limit((if row { inner } else { fmax(inner, base) }) + m.margin, m.min, m.max)
+}
+
+fn widths_up(mut t: Tree, runs: Runs) {
+    let i = t.nodes.len()
+    while i > 0 {
+        i -= 1
+        let node = t.nodes[i]
+        let s = t.styles[i]
+        let b = t.boxes[i]
+        if node.text != NONE {
+            let run = runs.runs[t.texts[node.text.to_u64()].run.to_u64()]
+            b.max_c = run.width
+            b.min_c = run.min_width
+            b.wrap_c = run.width
+        } else if s.dir is .Row && b.flow > 1 {
+            let gaps = (b.flow - 1).to_f32() * s.gap
+            b.max_c += gaps
+            b.min_c += gaps
+            b.rigid += gaps
+        }
+        let pad = hpad(s)
+        // gpui measures childless elements without their own limits, and containers with them.
+        let leaf = node.end.to_u64() == i + 1
+        b.raw = if leaf { b.max_c + pad } else { limit_w(b.max_c + pad, s) }
+        b.auto_min = if leaf { b.min_c + pad } else { limit_w(b.min_c + pad, s) }
+        if s.w is .Px(v) {
+            let w = limit_w(v, s)
+            b.max_c = w
+            b.min_c = w
+            b.rigid = w
+            b.wrap_c = 0.0
+        } else {
+            b.max_c = limit_w(b.max_c + pad, s)
+            b.min_c = limit_w(b.min_c + pad, s)
+            b.rigid = limit_w(b.rigid + pad, s)
+            b.wrap_c = limit_w(b.wrap_c + pad, s)
+        }
+        t.boxes[i] = b
+        if node.parent != NONE && !s.absolute {
+            let p = node.parent.to_u64()
+            let out = s.margin.l + s.margin.r
+            let row = t.styles[p].dir is .Row
+            let pb = t.boxes[p]
+            pb.flow += 1
+            if row {
+                let item = Item {
+                    content: b.raw, size: s.w, basis: s.basis, min: s.min_w, max: s.max_w, auto_min: b.auto_min
+                    pad, margin: out, grow: s.grow, shrink: s.shrink, clip: s.clip
+                }
+                pb.max_c += item.contribution(true)
+                pb.rigid += item.snug()
+                item.content = b.auto_min
+                pb.min_c += item.contribution(true)
+            } else {
+                pb.max_c = fmax(pb.max_c, b.max_c + out)
+                pb.min_c = fmax(pb.min_c, b.min_c + out)
+                pb.rigid = fmax(pb.rigid, b.rigid + out)
+                pb.wrap_c = fmax(pb.wrap_c, b.wrap_c + out)
+            }
+            t.boxes[p] = pb
+        }
+    }
+}
+
+/// The width of a box hugging its content with `room` to spare.
+@inline
+fn fit(b: LBox, room: f32) -> f32 { fmax(b.rigid, fmin(b.wrap_c, room)) }
+
+/// Sets a flex item up for `flex`: its base size and the limits its final size stays within.
+@inline
+fn ready(mut b: LBox, m: Item) {
+    b.base = m.base()
+    b.lo = m.floor()
+    b.hi = m.max
+    b.main = limit(b.base, fmax(b.lo, m.pad), b.hi)
+    b.frozen = false
+}
+
+/// Resolves the in-flow children's `main` sizes to fill `room`, following CSS's flexible length
+/// algorithm. `sum` is what they and the gaps between them take at their hypothetical sizes, and
+/// `fixed` is the part of it that's gaps and margins.
+fn flex(mut t: Tree, first: u64, end: u64, row: bool, room: f32, sum: f32, fixed: f32) {
+    if sum == room { return }
+    let growing = sum < room
+    // What can't flex this way keeps its hypothetical size.
+    let used = fixed
+    let c = first
+    while c < end {
+        let s = t.styles[c]
+        if !s.absolute {
+            let b = t.boxes[c]
+            let stuck = (s.grow == 0.0 && s.shrink == 0.0) || (if growing { b.base > b.main } else { b.base < b.main })
+            t.boxes[c].frozen = stuck
+            used += if stuck { b.main } else { b.base }
+        }
+        c = t.nodes[c].end.to_u64()
+    }
+    let first_free = room - used
+    while true {
+        let factors: f32 = 0.0
+        let weights: f32 = 0.0
+        let open = false
+        used = fixed
+        c = first
+        while c < end {
+            let s = t.styles[c]
+            if !s.absolute {
+                let b = t.boxes[c]
+                if b.frozen {
+                    used += b.main
+                } else {
+                    open = true
+                    used += b.base
+                    factors += if growing { s.grow } else { s.shrink }
+                    weights += if growing { s.grow } else { s.shrink * (b.base - pad_of(s, row)) }
+                }
+            }
+            c = t.nodes[c].end.to_u64()
+        }
+        if !open { return }
+        let free = room - used
+        if factors < 1.0 {
+            free = if growing { fmin(first_free * factors, free) } else { fmax(first_free * factors, free) }
+        }
+        let share = if weights > 0.0 { free / weights } else { 0.0f32 }
+        let over: f32 = 0.0
+        c = first
+        while c < end {
+            let s = t.styles[c]
+            let b = t.boxes[c]
+            if !s.absolute && !b.frozen {
+                let want = b.base + share * (if growing { s.grow } else { s.shrink * (b.base - pad_of(s, row)) })
+                let got = fmax(limit(want, b.lo, b.hi), 0.0)
+                t.boxes[c].main = got
+                over += got - want
+            }
+            c = t.nodes[c].end.to_u64()
+        }
+        if over < 0.001 && over > -0.001 { return }
+        // Only the items that hit the limit most of the overshoot is on are settled.
+        let settled = false
+        c = first
+        while c < end {
+            let s = t.styles[c]
+            let b = t.boxes[c]
+            if !s.absolute && !b.frozen && (if over > 0.0 { b.main <= b.lo } else { b.main >= b.hi }) {
+                t.boxes[c].frozen = true
+                settled = true
+            }
+            c = t.nodes[c].end.to_u64()
+        }
+        if !settled { return }
+    }
+}
+
+@inline
+fn pad_of(s: Style, row: bool) -> f32 { if row { hpad(s) } else { vpad(s) } }
+
+/// A length once what it's a fraction of is known.
+@inline
+fn solid(l: Len, of: f32) -> Len { if l is .Frac(f) { Len.Px(f * of) } else { l } }
+
+fn widths_down(mut t: Tree) {
+    for i in 0..t.nodes.len() {
+        let end = t.nodes[i].end.to_u64()
+        if end == i + 1 { continue }
+        let s = t.styles[i]
+        let inner = fmax(t.boxes[i].w - hpad(s), 0.0)
+        let padding_box = t.boxes[i].w - 2.0 * s.border
+        let is_row = s.dir is .Row
+        let used: f32 = 0.0
+        let fixed: f32 = 0.0
+        let c = i + 1
+        while c < end {
+            let cs = t.styles[c]
+            let b = t.boxes[c]
+            let out = cs.margin.l + cs.margin.r
+            if cs.absolute {
+                let w = length(cs.w, padding_box, fit(b, padding_box - out))
+                if is_auto(cs.w) && !is_auto(cs.left) && !is_auto(cs.right) {
+                    w = padding_box - length(cs.left, padding_box, 0.0) - length(cs.right, padding_box, 0.0) - out
+                }
+                b.w = limit_w(w, cs)
+            } else if is_row {
+                ready(mut b, Item {
+                    content: b.raw, size: solid(cs.w, inner), basis: solid(cs.basis, inner), min: cs.min_w, max: cs.max_w
+                    auto_min: b.auto_min, pad: hpad(cs), margin: out, grow: cs.grow, shrink: cs.shrink, clip: cs.clip
+                })
+                used += b.main + out
+                fixed += out
+            } else {
+                let room = inner - out
+                let a = if s.dir is .Block { Align.Stretch } else { cs.align_self ?? s.align }
+                let v = length(cs.w, inner, if a is .Stretch { fmax(room, 0.0) } else { fit(b, room) })
+                b.w = if (a is .Stretch && is_auto(cs.w)) || set_in_block(s.dir, cs.w, false) {
+                    at_least_pad(limit(v, cs.min_w, cs.max_w), hpad(cs), own_floor_w(t, c))
+                } else { limit_w(v, cs) }
+            }
+            t.boxes[c] = b
+            c = t.nodes[c].end.to_u64()
+        }
+        if is_row {
+            let flow = t.boxes[i].flow
+            let gaps = if flow > 1 { (flow - 1).to_f32() * s.gap } else { 0.0f32 }
+            flex(mut t, i + 1, end, true, t.boxes[i].w - hpad(s), used + gaps, fixed + gaps)
+            c = i + 1
+            while c < end {
+                if !t.styles[c].absolute {
+                    t.boxes[c].w = at_least_pad(t.boxes[c].main, hpad(t.styles[c]), own_floor_w(t, c))
+                }
+                c = t.nodes[c].end.to_u64()
+            }
+        }
+    }
+}
+
+fn heights_up(mut t: Tree, runs: Runs) {
+    let i = t.nodes.len()
+    while i > 0 {
+        i -= 1
+        let node = t.nodes[i]
+        let s = t.styles[i]
+        let b = t.boxes[i]
+        if node.text != NONE {
+            let leaf = t.texts[node.text.to_u64()]
+            let run = runs.runs[leaf.run.to_u64()]
+            let room = b.w - hpad(s)
+            let lines: u32 = 1
+            if run.width > room + 0.01 || run.breaks { lines = runs.count_lines(leaf.run, room) }
+            t.texts[node.text.to_u64()].lines = lines
+            b.max_h = lines.to_f32() * line_height(s.text)
+            b.fit_h = b.max_h
+        } else if s.dir is .Col && b.flow > 1 {
+            let gaps = (b.flow - 1).to_f32() * s.gap
+            b.max_h += gaps
+            b.fit_h += gaps
+        }
+        let pad = vpad(s)
+        b.raw = if node.end.to_u64() == i + 1 { b.max_h + pad } else { limit_h(b.max_h + pad, s) }
+        b.auto_min = b.raw
+        if s.h is .Px(v) {
+            b.max_h = limit_h(v, s)
+            b.fit_h = b.max_h
+        } else {
+            b.max_h = limit_h(b.max_h + pad, s)
+            b.fit_h = limit_h(b.fit_h + pad, s)
+        }
+        t.boxes[i] = b
+        if node.parent != NONE && !s.absolute {
+            let p = node.parent.to_u64()
+            let out = s.margin.t + s.margin.b
+            let pb = t.boxes[p]
+            match t.styles[p].dir {
+                .Row => {
+                    pb.max_h = fmax(pb.max_h, b.max_h + out)
+                    pb.fit_h = fmax(pb.fit_h, b.fit_h + out)
+                }
+                .Col => {
+                    let item = Item {
+                        content: b.raw, size: s.h, basis: s.basis, min: s.min_h, max: s.max_h, auto_min: b.auto_min
+                        pad, margin: out, grow: s.grow, shrink: s.shrink, clip: s.clip
+                    }
+                    pb.max_h += item.contribution(false)
+                    pb.fit_h += item.snug()
+                }
+                .Block => {
+                    let own = b.max_h
+                    if s.h is .Px(v) { own = at_least_pad(limit(v, s.min_h, s.max_h), pad, own_floor(t, i)) }
+                    pb.max_h += own + out
+                    pb.fit_h += own + out
+                }
+            }
+            t.boxes[p] = pb
+        }
+    }
+}
+
+@inline
+pub fn line_height(s: TextStyle) -> f32 {
+    if s.line_height > 0.0 { s.line_height } else { s.size * 1.5 }
+}
+
+/// Where the first child starts and the extra space between children.
+@inline
+fn spread(j: Justify, free: f32, n: u32) -> (f32, f32) {
+    let k = n.to_f32()
+    let room = fmax(free, 0.0)
+    match j {
+        .Start => (0.0f32, 0.0f32),
+        .Center => (free * 0.5, 0.0f32),
+        .End => (free, 0.0f32),
+        .Between => (0.0f32, if n > 1 { room / (k - 1.0) } else { 0.0f32 }),
+        .Around => (room / k * 0.5, room / k),
+        .Evenly => (room / (k + 1.0), room / (k + 1.0)),
+    }
+}
+
+@inline
+fn cross_at(a: Align, room: f32) -> f32 {
+    match a {
+        .Center => room * 0.5,
+        .End => room,
+        _ => 0.0f32,
+    }
+}
+
+fn place_down(mut t: Tree) {
+    for i in 0..t.nodes.len() {
+        let end = t.nodes[i].end.to_u64()
+        if end == i + 1 { continue }
+        let s = t.styles[i]
+        let me = t.boxes[i]
+        let is_row = s.dir is .Row
+        let iw = fmax(me.w - hpad(s), 0.0)
+        let ih = fmax(me.h - vpad(s), 0.0)
+        let pw = me.w - 2.0 * s.border
+        let ph = me.h - 2.0 * s.border
+        let used: f32 = 0.0
+        let fixed: f32 = 0.0
+        let c = i + 1
+        while c < end {
+            let cs = t.styles[c]
+            let b = t.boxes[c]
+            let out = cs.margin.t + cs.margin.b
+            // A fraction of an unknown height is no height at all.
+            let want_h = if !me.definite && cs.h is .Frac(_) { Len.Auto } else { cs.h }
+            b.definite = !is_auto(want_h)
+            if cs.absolute {
+                b.definite = !is_auto(cs.h)
+                let bh = length(cs.h, ph, b.fit_h)
+                if is_auto(cs.h) && !is_auto(cs.top) && !is_auto(cs.bottom) {
+                    bh = ph - length(cs.top, ph, 0.0) - length(cs.bottom, ph, 0.0) - out
+                    b.definite = true
+                }
+                b.h = limit_h(bh, cs)
+                let x = me.x + s.border + cs.margin.l
+                let y = me.y + s.border + cs.margin.t
+                b.x = if !is_auto(cs.left) || is_auto(cs.right) {
+                    x + length(cs.left, pw, s.pad.l)
+                } else {
+                    me.x + s.border + pw - length(cs.right, pw, 0.0) - b.w - cs.margin.r
+                }
+                b.y = if !is_auto(cs.top) || is_auto(cs.bottom) {
+                    y + length(cs.top, ph, s.pad.t)
+                } else {
+                    me.y + s.border + ph - length(cs.bottom, ph, 0.0) - b.h - cs.margin.b
+                }
+            } else if is_row {
+                let a = cs.align_self ?? s.align
+                b.h = if a is .Stretch && is_auto(cs.h) {
+                    at_least_pad(limit(fmax(ih - out, 0.0), cs.min_h, cs.max_h), vpad(cs), own_floor(t, c))
+                } else {
+                    limit_h(length(want_h, ih, if me.hugs { b.max_h } else { b.fit_h }), cs)
+                }
+                b.definite = b.definite || (a is .Stretch && is_auto(cs.h))
+                b.y = me.y + s.border + s.pad.t + cs.margin.t + cross_at(a, ih - out - b.h)
+                // Heights are resolved from here on; `main` is still the width flexing settled on.
+                used += b.main + cs.margin.l + cs.margin.r
+            } else {
+                if s.dir is .Col {
+                    let basis = if me.definite { solid(cs.basis, ih) } else { cs.basis }
+                    ready(mut b, Item {
+                        content: b.raw, size: solid(want_h, ih), basis, min: cs.min_h, max: cs.max_h
+                        auto_min: b.auto_min, pad: vpad(cs), margin: out, grow: cs.grow, shrink: cs.shrink, clip: cs.clip
+                    })
+                    b.definite = me.definite || b.definite || basis is .Px(_)
+                } else {
+                    b.hugs = is_auto(want_h)
+                    let lo = if set_in_block(s.dir, cs.h, own_floor(t, c)) { 0.0f32 } else { vpad(cs) }
+                    b.main = limit(length(want_h, ih, b.max_h), fmax(cs.min_h, lo), cs.max_h)
+                }
+                fixed += out
+                used += b.main + out
+            }
+            t.boxes[c] = b
+            c = t.nodes[c].end.to_u64()
+        }
+        let flow = me.flow
+        if flow == 0 { continue }
+        let gaps = (flow - 1).to_f32() * s.gap
+        used += gaps
+        fixed += gaps
+        let scroll: f32 = 0.0
+        if !is_row {
+            if s.scroll != 0 {
+                let k = t.scroll_slot(s.scroll)
+                let content = used + vpad(s)
+                t.scrolls[k].content = content
+                t.scrolls[k].view = me.h
+                t.scrolls[k].y = limit(t.scrolls[k].y, 0.0, fmax(content - me.h, 0.0))
+                scroll = t.scrolls[k].y
+            }
+            if s.dir is .Col && (s.scroll == 0 || used < ih) { flex(mut t, i + 1, end, false, me.h - vpad(s), used, fixed) }
+            used = fixed
+            c = i + 1
+            while c < end {
+                if !t.styles[c].absolute {
+                    let h = t.boxes[c].main
+                    t.boxes[c].h = at_least_pad(h, vpad(t.styles[c]), own_floor(t, c))
+                    used += h
+                }
+                c = t.nodes[c].end.to_u64()
+            }
+        }
+        let (at, extra) = spread(s.justify, (if is_row { me.w - hpad(s) } else { me.h - vpad(s) }) - used, flow)
+        let pen = at + (if is_row { me.x + s.pad.l } else { me.y + s.pad.t - scroll }) + s.border
+        c = i + 1
+        while c < end {
+            let cs = t.styles[c]
+            if !cs.absolute {
+                let b = t.boxes[c]
+                if is_row {
+                    t.boxes[c].x = pen + cs.margin.l
+                    pen += b.w + cs.margin.l + cs.margin.r + s.gap + extra
+                } else {
+                    let a = if s.dir is .Block { Align.Stretch } else { cs.align_self ?? s.align }
+                    t.boxes[c].x = me.x + s.border + s.pad.l + cs.margin.l + cross_at(a, iw - cs.margin.l - cs.margin.r - b.w)
+                    t.boxes[c].y = pen + cs.margin.t
+                    pen += b.h + cs.margin.t + cs.margin.b + s.gap + extra
+                }
+            }
+            c = t.nodes[c].end.to_u64()
+        }
+    }
+}

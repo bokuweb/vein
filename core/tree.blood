@@ -1,0 +1,149 @@
+/// The element tree of one frame: flat pre-order arrays, cleared and refilled every frame without
+/// allocating once warm. A node's children are found by hopping over subtrees with `Node.end`.
+namespace vein
+
+pub const NONE: u32 = 0xffff_ffffu32
+
+@derive(Copy)
+pub struct Node {
+    /// One past the last descendant.
+    end: u32
+    parent: u32
+    /// The text leaf's index in `Tree.texts`, or `NONE`.
+    text: u32
+    /// Indices into `Scene.clips`: what clips this node, and what clips its children.
+    clip: u32 = 0
+    inner: u32 = 0
+}
+
+/// Layout state. `x`/`y`/`w`/`h` are the border box in window coordinates once layout is done.
+@derive(Copy)
+pub struct LBox {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// Intrinsic widths; while a node's children are visited, their running totals.
+    max_c: f32 = 0.0
+    min_c: f32 = 0.0
+    /// What a hugging box takes when its parent has a definite width: `rigid`, or more if there's
+    /// text (`wrap_c` wide unwrapped) and room for it. Rows count each child's flex basis here.
+    rigid: f32 = 0.0
+    wrap_c: f32 = 0.0
+    /// The same pair for heights: max-content, and hugging inside a definite height.
+    max_h: f32 = 0.0
+    fit_h: f32 = 0.0
+    /// Content sizes along the axis being resolved, before this node's own set size: the flex base
+    /// of an auto-sized item, and the least it shrinks to.
+    raw: f32 = 0.0
+    auto_min: f32 = 0.0
+    /// Flex scratch: the base size, the size being resolved, its limits, and whether it's settled.
+    base: f32 = 0.0
+    main: f32 = 0.0
+    lo: f32 = 0.0
+    hi: f32 = 0.0
+    flow: u32 = 0
+    frozen: bool = false
+    /// Whether a child's fractional height has something to resolve against.
+    definite: bool = false
+    /// Whether the height came from the content of a box in a block, which leaves a row's children
+    /// to take their max-content heights.
+    hugs: bool = false
+}
+
+@derive(Copy)
+pub struct TextLeaf {
+    start: u32
+    len: u32
+    run: u32 = 0
+    lines: u32 = 1
+}
+
+pub struct Tree {
+    nodes: Vec<Node>
+    styles: Vec<Style>
+    boxes: Vec<LBox>
+    texts: Vec<TextLeaf>
+    bytes: Vec<u8>
+    /// Open elements, innermost last.
+    open: Vec<u32>
+    /// Scroll offsets by id, with the last content and viewport heights they were clamped to.
+    scrolls: Vec<Scroll>
+}
+
+@derive(Copy)
+pub struct Scroll { id: u64, y: f32 = 0.0, content: f32 = 0.0, view: f32 = 0.0 }
+
+pub fn Tree.new() -> Tree {
+    Tree { nodes: [], styles: [], boxes: [], texts: [], bytes: [], open: [], scrolls: [] }
+}
+
+pub fn Tree.clear(mut t: Tree) {
+    t.nodes.clear()
+    t.styles.clear()
+    t.boxes.clear()
+    t.texts.clear()
+    t.bytes.clear()
+    t.open.clear()
+}
+
+@inline
+pub fn Tree.current(t: Tree) -> u32 {
+    let n = t.open.len()
+    if n == 0 { NONE } else { t.open[n - 1] }
+}
+
+/// Resolves inherited text properties, then appends the node.
+fn Tree.push(mut t: Tree, move s: Style, text: u32) -> u32 {
+    let i = t.nodes.len().to_u32()
+    let parent = t.current()
+    // As in CSS, blocks have no gaps or justification.
+    if s.dir is .Block {
+        s.gap = 0.0
+        s.justify = .Start
+    }
+    if parent != NONE {
+        let up = t.styles[parent.to_u64()].text
+        if s.text.size == 0.0 { s.text.size = up.size }
+        if s.text.line_height == 0.0 { s.text.line_height = up.line_height }
+        if s.text.weight == 0 { s.text.weight = up.weight }
+        if s.text.color.rgba == 0 { s.text.color = up.color }
+    } else {
+        if s.text.size == 0.0 { s.text.size = 14.0 }
+        if s.text.weight == 0 { s.text.weight = 400 }
+        if s.text.color.rgba == 0 { s.text.color = Color { rgba: 0x000000ffu32 } }
+    }
+    t.nodes.push(Node { end: i + 1, parent, text })
+    t.styles.push(s)
+    t.boxes.push(LBox {})
+    i
+}
+
+pub fn Tree.begin(mut t: Tree, s: Style) {
+    let i = t.push(s, NONE)
+    t.open.push(i)
+}
+
+pub fn Tree.finish(mut t: Tree) {
+    let i = t.open.pop() ?? NONE
+    if i != NONE { t.nodes[i.to_u64()].end = t.nodes.len().to_u32() }
+}
+
+pub fn Tree.text(mut t: Tree, s: Style, text: [u8]) {
+    let start = t.bytes.len().to_u32()
+    t.bytes.push_bytes(text)
+    let leaf = t.texts.len().to_u32()
+    t.texts.push(TextLeaf { start, len: text.len().to_u32() })
+    let _ = t.push(s, leaf)
+}
+
+pub fn Tree.scroll_y(t: Tree, id: u64) -> f32 {
+    for s in t.scrolls { if s.id == id { return s.y } }
+    0.0
+}
+
+pub fn Tree.scroll_slot(mut t: Tree, id: u64) -> u64 {
+    for i in 0..t.scrolls.len() { if t.scrolls[i].id == id { return i } }
+    t.scrolls.push(Scroll { id })
+    t.scrolls.len() - 1
+}

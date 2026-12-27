@@ -1,0 +1,150 @@
+/// What an app's `draw` function builds into, and the loop's per-frame entry points.
+namespace vein
+
+struct Click<Msg> { node: u32, msg: Msg }
+
+/// Pointer state, in logical pixels.
+@derive(Copy)
+pub struct Pointer {
+    x: f32 = -1.0
+    y: f32 = -1.0
+    down: bool = false
+}
+
+/// A window's retained buffers. `Msg` is the app's message type, sent when something is clicked.
+pub struct Frame<Msg> {
+    tree: Tree
+    runs: Runs
+    scene: Scene
+    clicks: Vec<Click<Msg>>
+    pointer: Pointer = Pointer {}
+    /// Where the button went down, until it's released.
+    press_x: f32 = -1.0
+    press_y: f32 = -1.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    scale: f32 = 1.0
+    hover: u32 = NONE
+}
+
+pub fn Frame.new<Msg>() -> Frame<Msg> {
+    Frame<Msg> { tree: Tree.new(), runs: Runs.new(), scene: Scene.new(), clicks: Vec.new<Click<Msg>>() }
+}
+
+/// Starts a frame for a `w` by `h` point window.
+pub fn Frame.begin<Msg>(mut f: Frame<Msg>, w: f32, h: f32, scale: f32) {
+    f.w = w
+    f.h = h
+    f.scale = scale
+    f.tree.clear()
+    f.clicks.clear()
+}
+
+/// Adds an element whose children `body` adds: `f.el(vein.row().gap(4.0)) { mut f => f.text("hi") }`.
+@inline
+pub fn Frame.el<Msg>(mut f: Frame<Msg>, s: Style, body: (mut Frame<Msg>) -> ()) {
+    f.tree.begin(s)
+    body(mut f)
+    f.tree.finish()
+}
+
+/// Adds an element with no children.
+@inline
+pub fn Frame.leaf<Msg>(mut f: Frame<Msg>, s: Style) {
+    let _ = f.tree.push(s, NONE)
+}
+
+/// Adds text in the enclosing element's text style. It wraps when it doesn't fit.
+@inline
+pub fn Frame.text<Msg>(mut f: Frame<Msg>, text: [u8]) { f.tree.text(Style {}, text) }
+
+@inline
+pub fn Frame.text_styled<Msg>(mut f: Frame<Msg>, s: Style, text: [u8]) { f.tree.text(s, text) }
+
+/// Sends `msg` when the enclosing element is clicked.
+pub fn Frame.on_click<Msg>(mut f: Frame<Msg>, move msg: Msg) {
+    let node = f.tree.current()
+    f.clicks.push(Click<Msg> { node, msg })
+}
+
+/// A scrolling list of `count` rows, all `row_h` tall, which only builds the rows in view.
+/// `s` must have a `scroll_y` id and a height that doesn't come from its content.
+pub fn Frame.uniform_list<Msg>(mut f: Frame<Msg>, s: Style, count: u64, row_h: f32, body: (mut Frame<Msg>, u64) -> ()) {
+    let k = f.tree.scroll_slot(s.scroll)
+    let view = if f.tree.scrolls[k].view > 0.0 { f.tree.scrolls[k].view } else { f.h }
+    let top = f.tree.scrolls[k].y
+    let first = std.num.min((top / row_h).to_u64(), count)
+    let last = std.num.min(((top + view) / row_h).to_u64() + 1, count)
+    f.tree.begin(s)
+    if first > 0 { f.leaf(div().h(first.to_f32() * row_h).flex_none()) }
+    for i in first..last {
+        f.tree.begin(div().h(row_h).flex_none())
+        body(mut f, i)
+        f.tree.finish()
+    }
+    if last < count { f.leaf(div().h((count - last).to_f32() * row_h).flex_none()) }
+    f.tree.finish()
+}
+
+/// Shapes text, lays out and paints what `draw` built. `f.scene.insts` is then ready for the GPU.
+pub fn Frame.finish<Msg>(mut f: Frame<Msg>) needs { TextSystem } {
+    f.runs.begin(f.scale)
+    for i in 0..f.tree.nodes.len() {
+        let leaf = f.tree.nodes[i].text
+        if leaf == NONE { continue }
+        let k = leaf.to_u64()
+        let from = f.tree.texts[k].start.to_u64()
+        let to = from + f.tree.texts[k].len.to_u64()
+        let st = f.tree.styles[i].text
+        f.tree.texts[k].run = f.runs.get(f.tree.bytes[from..to], st.size, st.weight)
+    }
+    f.tree.layout(f.runs, f.w, f.h)
+    f.hover = f.scene.hit(mut f.tree, f.w, f.h, f.pointer.x, f.pointer.y)
+    f.scene.paint(f.tree, f.runs, f.scale, f.hover)
+}
+
+/// The clickable element under the point in the last finished frame: an index into `clicks`.
+fn Frame.click_at<Msg>(mut f: Frame<Msg>, x: f32, y: f32) -> Option<u64> {
+    let node = f.scene.hit(mut f.tree, f.w, f.h, x, y)
+    while node != NONE {
+        for i in 0..f.clicks.len() { if f.clicks[i].node == node { return .Some(i) } }
+        node = f.tree.nodes[node.to_u64()].parent
+    }
+    .None
+}
+
+pub fn Frame.pointer_down<Msg>(mut f: Frame<Msg>, x: f32, y: f32) {
+    f.pointer = Pointer { x, y, down: true }
+    f.press_x = x
+    f.press_y = y
+}
+
+/// Releases the button; returns the clicked element's message if the press began on it too.
+pub fn Frame.pointer_up<Msg: std.Clone>(mut f: Frame<Msg>, x: f32, y: f32) -> Option<Msg> {
+    f.pointer = Pointer { x, y, down: false }
+    let from = f.click_at(f.press_x, f.press_y)
+    let to = f.click_at(x, y)
+    match (from, to) {
+        (.Some(a), .Some(b)) => if a == b { .Some(f.clicks[b].msg.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Scrolls the innermost scroll container under the pointer that has room to move.
+pub fn Frame.wheel<Msg>(mut f: Frame<Msg>, x: f32, y: f32, dy: f32) -> bool {
+    let node = f.scene.hit(mut f.tree, f.w, f.h, x, y)
+    while node != NONE {
+        let id = f.tree.styles[node.to_u64()].scroll
+        if id != 0 {
+            let k = f.tree.scroll_slot(id)
+            let s = f.tree.scrolls[k]
+            let y2 = limit(s.y + dy, 0.0, fmax(s.content - s.view, 0.0))
+            if y2 != s.y {
+                f.tree.scrolls[k].y = y2
+                return true
+            }
+        }
+        node = f.tree.nodes[node.to_u64()].parent
+    }
+    false
+}

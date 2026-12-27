@@ -1,0 +1,20 @@
+/// A deterministic `TextSystem` for tests: every byte is one glyph, half the font size wide, except
+/// spaces, which draw nothing.
+namespace vein
+
+pub layer TextSystem.Fixed: TextSystem {
+    fn shape(size: f32, _weight: u32, text: [u8], mut out: [Shaped]) -> u32 {
+        let n = text.len()
+        if n > out.len() { return n.to_u32() }
+        let adv = size * 0.5
+        for i in 0..n {
+            out[i] = Shaped { font: 0, glyph: text[i].to_u32(), x: i.to_f32() * adv, y: 0.0, byte: i.to_u32(), advance: adv }
+        }
+        n.to_u32()
+    }
+    fn metrics(size: f32, _weight: u32) -> Metrics { Metrics { ascent: size * 0.8, descent: size * 0.2 } }
+    fn raster(_font: u32, _glyph: u32, _sub: u32, mut px: [u8]) -> Raster {
+        for i in 0..20u64 { px[i] = 255 }
+        Raster { w: 4, h: 5, left: 0, top: 5, color: 0 }
+    }
+}
