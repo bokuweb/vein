@@ -1,0 +1,26 @@
+[package]
+name = "vein-gpui-baseline"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Production feature set: no profiler, bench-support or test-support, which would slow gpui down.
+# `runtime_shaders` only moves shader compilation to startup, so full Xcode isn't needed.
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# For `parity`, which checks rather than times: no LTO, so it links in seconds.
+[profile.quick]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+incremental = true
+
+[workspace]

@@ -1,0 +1,112 @@
+namespace vein_parity
+
+@derive(Copy, Eq) enum Msg { Never }
+
+@overflow(wrap)
+fn next(mut r: u64, n: u64) -> u64 {
+    r ^= r << 13
+    r ^= r >> 7
+    r ^= r << 17
+    (r >> 11) % n
+}
+
+/// One of 0, 4, 8 .. 4 * (n - 1), as whole points so rounding can't differ.
+fn px(mut r: u64, n: u64) -> f32 { (next(mut r, n) * 4).to_f32() }
+
+fn len(mut r: u64, n: u64) -> vein.Len {
+    match next(mut r, 6) {
+        0 | 1 => .Px(32.0 + px(mut r, n)),
+        2 => .Frac(0.5),
+        _ => .Auto,
+    }
+}
+
+fn align(mut r: u64) -> vein.Align {
+    match next(mut r, 5) { 0 => .Start, 1 => .Center, 2 => .End, _ => .Stretch }
+}
+
+/// Limits never contradict each other (a maximum below a minimum or the padding): taffy's answers
+/// there are quirks nobody builds on.
+fn style(mut r: u64, parent: vein.Dir) -> vein.Style {
+    let s = match next(mut r, 5) { 0 | 1 => vein.row(), 2 | 3 => vein.col(), _ => vein.div() }
+    s.w = len(mut r, 30)
+    s.h = len(mut r, 20)
+    s.align = align(mut r)
+    if next(mut r, 5) == 0 { s.align_self = .Some(align(mut r)) }
+    s.justify = match next(mut r, 8) { 0 => .Center, 1 => .End, 2 => .Between, 3 => .Around, 4 => .Evenly, _ => .Start }
+    if next(mut r, 3) == 0 { s.gap = px(mut r, 4) }
+    if next(mut r, 3) == 0 { s.pad = vein.Edges { l: px(mut r, 4), t: px(mut r, 4), r: px(mut r, 4), b: px(mut r, 4) } }
+    // Block margins collapse in gpui, and don't here.
+    if next(mut r, 4) == 0 && !(parent is .Block) {
+        s.margin = vein.Edges { l: px(mut r, 4), t: px(mut r, 4), r: px(mut r, 4), b: px(mut r, 4) }
+    }
+    if next(mut r, 5) == 0 { s.border = 1.0 }
+    match next(mut r, 6) {
+        0 => s = s.flex_1(),
+        1 => s = s.flex_none(),
+        2 => s.grow = next(mut r, 3).to_f32(),
+        _ => {}
+    }
+    if next(mut r, 6) == 0 { s.min_w = px(mut r, 10) }
+    if next(mut r, 6) == 0 { s.max_w = 40.0 + px(mut r, 40) }
+    if next(mut r, 6) == 0 { s.min_h = px(mut r, 10) }
+    if next(mut r, 6) == 0 { s.max_h = 40.0 + px(mut r, 30) }
+    if next(mut r, 8) == 0 { s.clip = true }
+    if next(mut r, 10) == 0 {
+        s.absolute = true
+        if next(mut r, 2) == 0 { s.left = .Px(px(mut r, 6)) } else { s.right = .Px(px(mut r, 6)) }
+        if next(mut r, 2) == 0 { s.top = .Px(px(mut r, 6)) } else { s.bottom = .Px(px(mut r, 6)) }
+    }
+    s
+}
+
+fn grow(mut r: u64, mut f: vein.Frame<Msg>, parent: vein.Dir, depth: u64) {
+    let s = style(mut r, parent)
+    let kids = if depth == 0 { 0u64 } else { next(mut r, 5) }
+    f.tree.begin(s)
+    for _k in 0..kids { grow(mut r, mut f, s.dir, depth - 1) }
+    f.tree.finish()
+}
+
+fn n(v: f32) -> i64 { (v * 64.0).round().to_i64() }
+
+fn show(l: vein.Len) -> str {
+    match l { .Auto => "a", .Px(v) => "p${n(v)}", .Frac(v) => "f${n(v)}" }
+}
+
+fn align_name(a: vein.Align) -> str { match a { .Stretch => "x", .Start => "s", .Center => "c", .End => "e" } }
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let seed = if a.len() > 0 { std.num.parse_u64(a[0]) ?? 1 } else { 1 }
+        let trees = if a.len() > 1 { std.num.parse_u64(a[1]) ?? 100 } else { 100 }
+        let r: u64 = (seed + 1) * 0x9e3779b97f4a7u64
+        let out = std.bytes.Bytes.new()
+        for _t in 0..trees {
+            let f = vein.Frame.new<Msg>()
+            f.begin(400.0, 300.0, 2.0)
+            let root = match next(mut r, 3) { 0 => vein.row(), 1 => vein.col(), _ => vein.div() }
+            f.tree.begin(root)
+            for _k in 0..1 + next(mut r, 4) { grow(mut r, mut f, root.dir, 3) }
+            f.tree.finish()
+            provide { vein.TextSystem.Fixed } { f.finish() }
+            out.push_str("tree ${f.tree.nodes.len()}\n")
+            for i in 0..f.tree.nodes.len() {
+                let s = f.tree.styles[i]
+                let b = f.tree.boxes[i]
+                let dir = match s.dir { .Row => "r", .Col => "c", .Block => "b" }
+                let j = match s.justify { .Start => "s", .Center => "c", .End => "e", .Between => "b", .Around => "a", .Evenly => "v" }
+                let me = match s.align_self { .None => "-", .Some(v) => align_name(v) }
+                out.push_str("${f.tree.nodes[i].end} $dir ${align_name(s.align)} $me $j ${if s.absolute { 1u64 } else { 0u64 }} ${if s.clip { 1u64 } else { 0u64 }} ")
+                out.push_str("${show(s.w)} ${show(s.h)} ${show(s.basis)} ${show(s.left)} ${show(s.top)} ${show(s.right)} ${show(s.bottom)} ")
+                out.push_str("${n(s.min_w)} ${n(s.min_h)} ${n(fmin(s.max_w))} ${n(fmin(s.max_h))} ${n(s.grow)} ${n(s.shrink)} ${n(s.gap)} ")
+                out.push_str("${n(s.pad.l)} ${n(s.pad.t)} ${n(s.pad.r)} ${n(s.pad.b)} ${n(s.margin.l)} ${n(s.margin.t)} ${n(s.margin.r)} ${n(s.margin.b)} ${n(s.border)} ")
+                out.push_str("${n(b.x)} ${n(b.y)} ${n(b.w)} ${n(b.h)}\n")
+            }
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+}
+
+fn fmin(v: f32) -> f32 { if v > 1.0e6 { 1.0e6 } else { v } }

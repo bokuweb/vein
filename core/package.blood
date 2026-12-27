@@ -1,0 +1,7 @@
+/// `vein`: the platform-free engine (styles, element tree, flex layout, text layout, scene encoding).
+/// It never touches the host: windows, fonts and the GPU live in `vein.mac`.
+Package {
+    name: "vein"
+    src: "."
+    caps: []
+}

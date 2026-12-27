@@ -1,0 +1,336 @@
+/// Shaped text runs, cached across frames, over a glyph atlas packed here in Blood. The host only
+/// shapes a string and rasterizes single glyphs, through the `TextSystem` service.
+namespace vein
+
+/// One shaped glyph. Positions are device pixels from the run's left end on its baseline.
+@repr(C, nopad) @derive(Copy)
+pub struct Shaped {
+    /// A host font handle: fallback fonts differ from the one asked for.
+    font: u32
+    glyph: u32
+    x: f32
+    y: f32
+    /// The byte in the source text this glyph starts at.
+    byte: u32
+    advance: f32
+}
+
+/// A rasterized glyph's size and its offset from the pen (`top` grows upwards), in device pixels.
+@repr(C, nopad) @derive(Copy)
+pub struct Raster {
+    w: u32
+    h: u32
+    left: i32
+    top: i32
+    /// 1 when the pixels are premultiplied RGBA (emoji) rather than coverage.
+    color: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Metrics { ascent: f32, descent: f32 }
+
+pub service TextSystem {
+    /// Shapes `text` as one line at `size` device pixels; returns the glyph count. If that's more
+    /// than `out` holds, nothing is written and the caller retries with room.
+    fn shape(size: f32, weight: u32, text: [u8], mut out: [Shaped]) -> u32
+    fn metrics(size: f32, weight: u32) -> Metrics
+    /// Draws `glyph` moved right by `sub` quarter pixels into `px`, tightly packed.
+    fn raster(font: u32, glyph: u32, sub: u32, mut px: [u8]) -> Raster
+}
+
+@derive(Copy)
+pub struct RunGlyph {
+    /// Pen position and advance in device pixels.
+    x: f32
+    advance: f32
+    byte: u32
+    /// The quad relative to the pen origin of the run, and its place in the atlas.
+    left: f32
+    top: f32
+    w: f32
+    h: f32
+    uv: [u16; 4]
+    /// `KIND_GLYPH`, `KIND_EMOJI`, or `NONE` for blanks.
+    kind: u32
+    /// Whether a line may break before this glyph, and whether it's a newline or a space.
+    brk: bool
+    newline: bool
+    space: bool
+}
+
+@derive(Copy)
+pub struct Run {
+    hash: u64
+    text: u32
+    len: u32
+    size: f32
+    weight: u32
+    glyphs: u32
+    count: u32
+    /// Logical pixels.
+    width: f32
+    /// The widest piece that can't be broken.
+    min_width: f32
+    ascent: f32
+    descent: f32
+    /// Whether the text has newlines.
+    breaks: bool
+    used: u64
+}
+
+@derive(Copy, Eq, Hash)
+struct TileKey { font: u32, glyph: u32, sub: u32 }
+@derive(Copy)
+struct Tile { uv: [u16; 4], raster: Raster }
+
+pub const ATLAS: u32 = 2048
+
+/// A square texture filled in shelves, with the rows changed since the last upload.
+pub struct Atlas {
+    px: Vec<u8>
+    stride: u32
+    x: u32 = 0
+    y: u32 = 0
+    shelf: u32 = 0
+    dirty_from: u32 = 0
+    dirty_to: u32 = 0
+}
+
+pub fn Atlas.new(channels: u32) -> Atlas {
+    Atlas { px: Vec.filled<u8>((ATLAS * ATLAS * channels).to_u64(), 0), stride: ATLAS * channels }
+}
+
+/// Copies a `w` by `h` bitmap in; `.None` when the atlas is full.
+pub fn Atlas.add(mut a: Atlas, w: u32, h: u32, src: [u8]) -> Option<[u16; 4]> {
+    if a.x + w + 1 > ATLAS {
+        a.x = 0
+        a.y += a.shelf
+        a.shelf = 0
+    }
+    if w + 1 > ATLAS || a.y + h + 1 > ATLAS { return .None }
+    let ch = a.stride / ATLAS
+    let line = (w * ch).to_u64()
+    for r in 0..h {
+        let to = ((a.y + r) * a.stride + a.x * ch).to_u64()
+        let from = r.to_u64() * line
+        for k in 0..line { a.px[to + k] = src[from + k] }
+    }
+    let uv: [u16; 4] = [a.x.to_u16(), a.y.to_u16(), w.to_u16(), h.to_u16()]
+    if a.dirty_to == a.dirty_from { a.dirty_from = a.y }
+    a.dirty_from = std.num.min(a.dirty_from, a.y)
+    a.dirty_to = std.num.max(a.dirty_to, a.y + h)
+    a.x += w + 1
+    a.shelf = std.num.max(a.shelf, h + 1)
+    .Some(uv)
+}
+
+pub fn Atlas.reset(mut a: Atlas) {
+    a.x = 0
+    a.y = 0
+    a.shelf = 0
+}
+
+pub struct Runs {
+    runs: Vec<Run>
+    glyphs: Vec<RunGlyph>
+    bytes: Vec<u8>
+    /// Open addressing by `Run.hash`, holding run index + 1.
+    slots: Vec<u32>
+    tiles: Map<TileKey, Tile>
+    mono: Atlas
+    color: Atlas
+    shaped: Vec<Shaped>
+    bitmap: Vec<u8>
+    /// Counts frames, so runs nobody drew lately can go.
+    frame: u64 = 0
+    /// Set when a glyph didn't fit: the next frame starts over with an empty atlas.
+    full: bool = false
+    scale: f32 = 1.0
+}
+
+pub fn Runs.new() -> Runs {
+    Runs {
+        runs: [], glyphs: [], bytes: [], slots: Vec.filled<u32>(1024, 0), tiles: Map.new<TileKey, Tile>()
+        mono: Atlas.new(1), color: Atlas.new(4), shaped: Vec.filled<Shaped>(256, Shaped { font: 0, glyph: 0, x: 0.0, y: 0.0, byte: 0, advance: 0.0 })
+        bitmap: Vec.filled<u8>(256 * 256 * 4, 0)
+    }
+}
+
+fn Runs.forget(mut r: Runs) {
+    r.runs.clear()
+    r.glyphs.clear()
+    r.bytes.clear()
+    for i in 0..r.slots.len() { r.slots[i] = 0 }
+}
+
+/// Starts a frame, dropping the cache when the scale changed, the atlas filled up, or most of the
+/// runs have gone unused.
+pub fn Runs.begin(mut r: Runs, scale: f32) {
+    if r.full || r.scale != scale {
+        r.forget()
+        r.tiles = Map.new<TileKey, Tile>()
+        r.mono.reset()
+        r.color.reset()
+        r.full = false
+        r.scale = scale
+    } else if r.runs.len() > 4096 {
+        let live: u64 = 0
+        for run in r.runs { if run.used + 1 >= r.frame { live += 1 } }
+        if live * 4 < r.runs.len() { r.forget() }
+    }
+    r.frame += 1
+}
+
+@overflow(wrap)
+fn hash_text(text: [u8], size: f32, weight: u32) -> u64 {
+    let h: u64 = size.to_bits().to_u64() * 0x9e3779b97f4a7c15u64 + weight.to_u64() + text.len()
+    for b in text { h = (h ^ b.to_u64()) * 0x100000001b3u64 }
+    h ^ (h >> 29)
+}
+
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// The run for `text`, shaped now if it isn't cached.
+pub fn Runs.get(mut r: Runs, text: [u8], size: f32, weight: u32) -> u32 needs { TextSystem } {
+    let hash = hash_text(text, size, weight)
+    let mask = r.slots.len() - 1
+    let at = hash & mask
+    while r.slots[at] != 0 {
+        let k = (r.slots[at] - 1).to_u64()
+        let run = r.runs[k]
+        if run.hash == hash && run.size == size && run.weight == weight {
+            let from = run.text.to_u64()
+            if same_bytes(r.bytes[from..from + run.len.to_u64()], text) {
+                r.runs[k].used = r.frame
+                return k.to_u32()
+            }
+        }
+        at = (at + 1) & mask
+    }
+    let ix = r.shape(text, size, weight, hash)
+    r.slots[at] = ix + 1
+    if r.runs.len() * 2 > r.slots.len() { r.rehash() }
+    ix
+}
+
+fn Runs.rehash(mut r: Runs) {
+    let n = r.slots.len() * 2
+    r.slots = Vec.filled<u32>(n, 0)
+    for i in 0..r.runs.len() {
+        let at = r.runs[i].hash & (n - 1)
+        while r.slots[at] != 0 { at = (at + 1) & (n - 1) }
+        r.slots[at] = i.to_u32() + 1
+    }
+}
+
+/// Lines may also break before CJK characters, which aren't separated by spaces.
+@inline
+fn wide_lead(b: u8) -> bool { b >= 0xe3 && b <= 0xed }
+
+fn Runs.shape(mut r: Runs, text: [u8], size: f32, weight: u32, hash: u64) -> u32 needs { TextSystem } {
+    let px = size * r.scale
+    let n = TextSystem.shape(px, weight, text, mut r.shaped).to_u64()
+    if n > r.shaped.len() {
+        r.shaped = Vec.filled<Shaped>(n, Shaped { font: 0, glyph: 0, x: 0.0, y: 0.0, byte: 0, advance: 0.0 })
+        n = TextSystem.shape(px, weight, text, mut r.shaped).to_u64()
+    }
+    let m = TextSystem.metrics(px, weight)
+    let first = r.glyphs.len().to_u32()
+    let width: f32 = 0.0
+    let widest: f32 = 0.0
+    let word: f32 = 0.0
+    let breaks = false
+    let after_space = false
+    for i in 0..n {
+        let g = r.shaped[i]
+        let lead = if g.byte.to_u64() < text.len() { text[g.byte.to_u64()] } else { 0u8 }
+        let space = lead == ' ' || lead == '\t'
+        let newline = lead == '\n'
+        let brk = i > 0 && !space && (after_space || wide_lead(lead))
+        if brk || space || newline { word = 0.0 }
+        if !space && !newline { word += g.advance }
+        widest = fmax(widest, word)
+        width = fmax(width, g.x + g.advance)
+        breaks = breaks || newline
+        after_space = space
+        let out = RunGlyph {
+            x: g.x, advance: g.advance, byte: g.byte, left: 0.0, top: 0.0, w: 0.0, h: 0.0
+            uv: [0, 0, 0, 0], kind: NONE, brk, newline, space
+        }
+        if !space && !newline {
+            let whole = g.x.floor()
+            let sub = std.num.min(((g.x - whole) * 4.0).to_u32(), 3u32)
+            if r.tile(g.font, g.glyph, sub) is .Some(t) && t.raster.w > 0 {
+                out.left = whole + t.raster.left.to_f32()
+                out.top = g.y.round() - t.raster.top.to_f32()
+                out.w = t.raster.w.to_f32()
+                out.h = t.raster.h.to_f32()
+                out.uv = t.uv
+                out.kind = if t.raster.color == 1 { KIND_EMOJI } else { KIND_GLYPH }
+            }
+        }
+        r.glyphs.push(out)
+    }
+    let start = r.bytes.len().to_u32()
+    r.bytes.push_bytes(text)
+    r.runs.push(Run {
+        hash, text: start, len: text.len().to_u32(), size, weight, glyphs: first, count: n.to_u32()
+        width: width / r.scale, min_width: widest / r.scale, ascent: m.ascent, descent: m.descent, breaks, used: r.frame
+    })
+    r.runs.len().to_u32() - 1
+}
+
+fn Runs.tile(mut r: Runs, font: u32, glyph: u32, sub: u32) -> Option<Tile> needs { TextSystem } {
+    let key = TileKey { font, glyph, sub }
+    if r.tiles.lookup(key) is .Some(t) { return .Some(t) }
+    let raster = TextSystem.raster(font, glyph, sub, mut r.bitmap)
+    let spot: Option<[u16; 4]> = if raster.w == 0 || raster.h == 0 {
+        .Some([0, 0, 0, 0])
+    } else if raster.color == 1 {
+        r.color.add(raster.w, raster.h, r.bitmap)
+    } else {
+        r.mono.add(raster.w, raster.h, r.bitmap)
+    }
+    let .Some(uv) = spot else {
+        r.full = true
+        return .None
+    }
+    let t = Tile { uv, raster }
+    r.tiles.insert(key, t)
+    .Some(t)
+}
+
+/// Finds where the line starting at glyph `from` ends when it may be `room` device pixels wide.
+/// Returns the first glyph of the next line; every line takes at least one glyph.
+pub fn Runs.line_end(r: Runs, run: Run, from: u32, room: f32) -> u32 {
+    let base = run.glyphs.to_u64()
+    let x0 = r.glyphs[base + from.to_u64()].x
+    let last_break = from
+    let i = from
+    while i < run.count {
+        let g = r.glyphs[base + i.to_u64()]
+        if g.newline { return i + 1 }
+        if i > from && g.brk { last_break = i }
+        if i > from && !g.space && g.x + g.advance - x0 > room {
+            return if last_break > from { last_break } else { i }
+        }
+        i += 1
+    }
+    run.count
+}
+
+pub fn Runs.count_lines(r: Runs, ix: u32, width: f32) -> u32 {
+    let run = r.runs[ix.to_u64()]
+    let room = width * r.scale + 0.01
+    let lines: u32 = 0
+    let at: u32 = 0
+    while at < run.count {
+        at = r.line_end(run, at, room)
+        lines += 1
+    }
+    std.num.max(lines, 1u32)
+}

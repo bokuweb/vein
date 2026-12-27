@@ -1,0 +1,8 @@
+/// Prints random element trees with the boxes vein computes, for `bench/gpui`'s `parity` to check
+/// against gpui: `vein-parity SEED TREES | parity`.
+Package {
+    name: "vein-parity"
+    src: "."
+    entry: "vein_parity.main"
+    deps: [Dep { name: "vein" }]
+}

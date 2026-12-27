@@ -1,0 +1,32 @@
+/// The C surface of `host.m`, and the CoreText layer built on it.
+namespace vein.mac
+
+@repr(C, nopad) @derive(Copy)
+pub struct Event { kind: u32, mods: u32, x: f32, y: f32, dx: f32, dy: f32, code: u32, pad: u32 }
+
+pub const EV_DOWN: u32 = 1
+pub const EV_UP: u32 = 2
+pub const EV_MOVE: u32 = 3
+pub const EV_WHEEL: u32 = 4
+pub const EV_KEY: u32 = 5
+pub const EV_RESIZE: u32 = 6
+pub const EV_CLOSE: u32 = 7
+
+pub extern service Host {
+    fn open(w: f32, h: f32, title: [u8]) -> u32 = "vein_open"
+    fn open_headless() -> u32 = "vein_open_headless"
+    fn size(@ptr mut out: [f32]) = "vein_size"
+    fn poll(mut out: [Event], wait_ms: u32) -> u32 = "vein_poll"
+    fn atlas(which: u32, px: [u8], y0: u32, y1: u32) = "vein_atlas"
+    fn present(insts: [vein.Inst]) -> u32 = "vein_present"
+    fn render(insts: [vein.Inst], w: u32, h: u32, path: [u8]) -> u64 = "vein_render"
+    fn shape(size: f32, weight: u32, text: [u8], mut out: [vein.Shaped]) -> u32 = "vein_shape"
+    fn metrics(size: f32, weight: u32) -> vein.Metrics = "vein_metrics"
+    fn raster(font: u32, glyph: u32, sub: u32, mut px: [u8]) -> vein.Raster = "vein_raster"
+}
+
+pub layer CoreText: vein.TextSystem needs { Host } {
+    fn shape(size: f32, weight: u32, text: [u8], mut out: [vein.Shaped]) -> u32 { Host.shape(size, weight, text, mut out) }
+    fn metrics(size: f32, weight: u32) -> vein.Metrics { Host.metrics(size, weight) }
+    fn raster(font: u32, glyph: u32, sub: u32, mut px: [u8]) -> vein.Raster { Host.raster(font, glyph, sub, mut px) }
+}
