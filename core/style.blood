@@ -86,6 +86,8 @@ pub struct Style {
     bg: Color = Color {}
     hover_bg: Color = Color {}
     border_color: Color = Color {}
+    /// Replaces `border_color` while the element has the keyboard focus.
+    focus_color: Color = Color {}
     shadow: Shadow = Shadow {}
     text: TextStyle = TextStyle {}
 }
@@ -139,6 +141,7 @@ pub fn col() -> Style { Style { dir: .Col } }
 @inline pub fn Style.scroll_y(move s: Style, id: u64) -> Style { s.scroll = id; s.clip = true; s }
 @inline pub fn Style.rounded(move s: Style, v: f32) -> Style { s.radius = v; s }
 @inline pub fn Style.border(move s: Style, w: f32, c: Color) -> Style { s.border = w; s.border_color = c; s }
+@inline pub fn Style.focus_border(move s: Style, c: Color) -> Style { s.focus_color = c; s }
 @inline pub fn Style.bg(move s: Style, c: Color) -> Style { s.bg = c; s }
 @inline pub fn Style.hover_bg(move s: Style, c: Color) -> Style { s.hover_bg = c; s }
 @inline pub fn Style.shadow(move s: Style, blur: f32, dy: f32, c: Color) -> Style { s.shadow = Shadow { color: c, blur, dy }; s }

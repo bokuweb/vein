@@ -173,10 +173,17 @@ pub fn Runs.begin(mut r: Runs, scale: f32) {
         r.color.reset()
         r.full = false
         r.scale = scale
-    } else if r.runs.len() > 4096 {
+    } else if r.runs.len() > 4096 || r.glyphs.len() > 65536 {
+        // Editing long text leaves few but long runs behind, so count glyphs as well.
         let live: u64 = 0
-        for run in r.runs { if run.used + 1 >= r.frame { live += 1 } }
-        if live * 4 < r.runs.len() { r.forget() }
+        let glyphs: u64 = 0
+        for run in r.runs {
+            if run.used + 1 >= r.frame {
+                live += 1
+                glyphs += run.count.to_u64()
+            }
+        }
+        if live * 4 < r.runs.len() || glyphs * 4 < r.glyphs.len() { r.forget() }
     }
     r.frame += 1
 }
@@ -333,4 +340,101 @@ pub fn Runs.count_lines(r: Runs, ix: u32, width: f32) -> u32 {
         lines += 1
     }
     std.num.max(lines, 1u32)
+}
+
+/// A place in laid out text: its line, and its distance from the line's left end in logical pixels.
+@derive(Copy)
+pub struct Spot { line: u32, x: f32 }
+
+/// One line of a run: glyphs `from..to`, which start at byte `start`; the next line starts at `end`.
+@derive(Copy)
+struct Line { from: u32, to: u32, start: u64, end: u64, x0: f32, newline: bool }
+
+fn Runs.line(r: Runs, run: Run, from: u32, room: f32) -> Line {
+    let base = run.glyphs.to_u64()
+    let to = r.line_end(run, from, room)
+    Line {
+        from, to
+        start: r.glyphs[base + from.to_u64()].byte.to_u64()
+        end: if to < run.count { r.glyphs[base + to.to_u64()].byte.to_u64() } else { run.len.to_u64() }
+        x0: r.glyphs[base + from.to_u64()].x
+        newline: r.glyphs[base + to.to_u64() - 1].newline
+    }
+}
+
+/// Whether the text ends in a newline, so a caret after it sits on a line of its own.
+pub fn Runs.trails(r: Runs, ix: u32) -> bool {
+    let run = r.runs[ix.to_u64()]
+    run.count > 0 && r.glyphs[run.glyphs.to_u64() + run.count.to_u64() - 1].newline
+}
+
+/// Where the caret goes for a byte offset. `line_end` picks the end of a wrapped line over the
+/// start of the next, which has the same offset.
+pub fn Runs.spot(r: Runs, ix: u32, width: f32, byte: u64, line_end: bool) -> Spot {
+    let run = r.runs[ix.to_u64()]
+    let room = width * r.scale + 0.01
+    let base = run.glyphs.to_u64()
+    let line: u32 = 0
+    let at: u32 = 0
+    while at < run.count {
+        let l = r.line(run, at, room)
+        if byte < l.end || (l.to == run.count && !l.newline) || (line_end && byte == l.end && !l.newline) {
+            let x = l.x0
+            for i in l.from.to_u64()..l.to.to_u64() {
+                let g = r.glyphs[base + i]
+                if g.byte.to_u64() >= byte { return Spot { line, x: (g.x - l.x0) / r.scale } }
+                // Inside a glyph that stands for several letters.
+                let next = if i + 1 < l.to.to_u64() { r.glyphs[base + i + 1].byte.to_u64() } else { l.end }
+                x = g.x + g.advance
+                if byte < next {
+                    let k = (byte - g.byte.to_u64()).to_f32() / (next - g.byte.to_u64()).to_f32()
+                    return Spot { line, x: (g.x + g.advance * k - l.x0) / r.scale }
+                }
+            }
+            return Spot { line, x: (x - l.x0) / r.scale }
+        }
+        at = l.to
+        line += 1
+    }
+    Spot { line, x: 0.0 }
+}
+
+/// How wide the letters on a line are, in logical pixels.
+fn Runs.line_width(r: Runs, ix: u32, width: f32, line: u32) -> f32 {
+    let run = r.runs[ix.to_u64()]
+    let room = width * r.scale + 0.01
+    let at: u32 = 0
+    let k: u32 = 0
+    while at < run.count {
+        let l = r.line(run, at, room)
+        if k == line {
+            let g = r.glyphs[run.glyphs.to_u64() + l.to.to_u64() - 1]
+            return ((if l.newline { g.x } else { g.x + g.advance }) - l.x0) / r.scale
+        }
+        at = l.to
+        k += 1
+    }
+    0.0
+}
+
+/// The byte offset nearest to `x` on a line, and whether it's the end of a wrapped line.
+pub fn Runs.byte_at(r: Runs, ix: u32, width: f32, line: u32, x: f32) -> (u64, bool) {
+    let run = r.runs[ix.to_u64()]
+    let room = width * r.scale + 0.01
+    let base = run.glyphs.to_u64()
+    let at: u32 = 0
+    let k: u32 = 0
+    while at < run.count {
+        let l = r.line(run, at, room)
+        if k == line || (l.to == run.count && !l.newline) {
+            for i in l.from.to_u64()..l.to.to_u64() {
+                let g = r.glyphs[base + i]
+                if g.newline || x * r.scale < g.x + g.advance * 0.5 - l.x0 { return (g.byte.to_u64(), false) }
+            }
+            return (l.end, l.to < run.count)
+        }
+        at = l.to
+        k += 1
+    }
+    (run.len.to_u64(), false)
 }

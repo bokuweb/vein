@@ -1,0 +1,275 @@
+/// The text of one input: selection, editing, undo, and the text an input method is still composing.
+/// It knows nothing about lines on screen; `input.blood` adds that.
+namespace vein
+
+struct Edit {
+    at: u64
+    gone: Vec<u8>
+    put: Vec<u8>
+    /// The selection to restore on undo.
+    anchor: u64
+    caret: u64
+}
+
+pub struct Editor {
+    text: Vec<u8> = []
+    /// The selection runs between these byte offsets, always on grapheme boundaries.
+    anchor: u64 = 0
+    caret: u64 = 0
+    /// Where a line wraps, one offset is both a line's end and the next one's start. This picks the end.
+    at_line_end: bool = false
+    /// The column up and down aim for, or negative.
+    goal: f32 = -1.0
+    /// The composing text of an input method, which isn't in the undo history yet.
+    marked: bool = false
+    mark_from: u64 = 0
+    mark_to: u64 = 0
+    done: Vec<Edit> = []
+    undone: Vec<Edit> = []
+    /// Whether the next edit may join the last one, so undo takes back a word and not a letter.
+    joins: bool = false
+}
+
+const HISTORY: u64 = 500
+
+@inline pub fn Editor.from(e: Editor) -> u64 { std.num.min(e.anchor, e.caret) }
+@inline pub fn Editor.to(e: Editor) -> u64 { std.num.max(e.anchor, e.caret) }
+
+fn splice(mut v: Vec<u8>, from: u64, to: u64, put: [u8]) {
+    let tail = v.len() - to
+    let at = from + put.len()
+    if at + tail > v.len() { v.resize_u8(at + tail, 0) }
+    v.copy_within(at, to, tail)
+    v.truncate(at + tail)
+    for i in 0..put.len() { v[from + i] = put[i] }
+}
+
+/// The nearest grapheme boundary at or before `at`.
+fn Editor.snap(e: Editor, at: u64) -> u64 {
+    if at >= e.text.len() { return e.text.len() }
+    if at == 0 { return 0 }
+    let p = std.text.prev_grapheme_bytes(e.text, at)
+    if std.text.next_grapheme_bytes(e.text, p) == at { at } else { p }
+}
+
+/// Moves the caret, and the other end of the selection with it unless `extend`.
+pub fn Editor.move_to(mut e: Editor, at: u64, extend: bool) {
+    e.commit()
+    e.caret = e.snap(at)
+    if !extend { e.anchor = e.caret }
+    e.at_line_end = false
+    e.goal = -1.0
+    e.joins = false
+}
+
+pub fn Editor.select_all(mut e: Editor) {
+    e.move_to(0, false)
+    e.move_to(e.text.len(), true)
+}
+
+/// Replaces the selection.
+pub fn Editor.insert(mut e: Editor, put: [u8]) {
+    e.commit()
+    let from = e.from()
+    let to = e.to()
+    e.replace(from, to, put)
+}
+
+/// Replaces `from..to` as one step of the undo history.
+fn Editor.replace(mut e: Editor, from: u64, to: u64, put: [u8]) {
+    if from == to && put.len() == 0 { return }
+    e.undone.clear()
+    let n = e.done.len()
+    let joined = false
+    if e.joins && n > 0 {
+        let end = e.done[n - 1].at + e.done[n - 1].put.len()
+        if from == to && from == end && e.done[n - 1].put.len() > 0 && !(put[0] == ' ' || put[0] == '\n') {
+            e.done[n - 1].put.push_bytes(put)
+            joined = true
+        } else if put.len() == 0 && to == e.done[n - 1].at && e.done[n - 1].put.len() == 0 {
+            splice(mut e.done[n - 1].gone, 0, 0, e.text[from..to])
+            e.done[n - 1].at = from
+            joined = true
+        }
+    }
+    if !joined {
+        let step = Edit { at: from, gone: [], put: [], anchor: e.anchor, caret: e.caret }
+        step.gone.push_bytes(e.text[from..to])
+        step.put.push_bytes(put)
+        if n >= HISTORY { e.done.drop_front(HISTORY / 5) }
+        e.done.push(step)
+    }
+    splice(mut e.text, from, to, put)
+    e.caret = from + put.len()
+    e.anchor = e.caret
+    e.at_line_end = false
+    e.goal = -1.0
+    e.joins = true
+}
+
+/// Deletes the selection, or up to `at` when nothing is selected. Returns whether anything went.
+pub fn Editor.delete_to(mut e: Editor, at: u64) -> bool {
+    e.commit()
+    let from = if e.anchor != e.caret { e.from() } else { std.num.min(e.caret, at) }
+    let to = if e.anchor != e.caret { e.to() } else { std.num.max(e.caret, at) }
+    if from == to { return false }
+    e.replace(from, to, [])
+    true
+}
+
+pub fn Editor.undo(mut e: Editor) -> bool {
+    e.commit()
+    let .Some(s) = e.done.try_pop() else { return false }
+    splice(mut e.text, s.at, s.at + s.put.len(), s.gone)
+    e.anchor = s.anchor
+    e.caret = s.caret
+    e.at_line_end = false
+    e.goal = -1.0
+    e.joins = false
+    e.undone.push(s)
+    true
+}
+
+pub fn Editor.redo(mut e: Editor) -> bool {
+    e.commit()
+    let .Some(s) = e.undone.try_pop() else { return false }
+    splice(mut e.text, s.at, s.at + s.gone.len(), s.put)
+    e.caret = s.at + s.put.len()
+    e.anchor = e.caret
+    e.at_line_end = false
+    e.goal = -1.0
+    e.joins = false
+    e.done.push(s)
+    true
+}
+
+/// Shows `text` as still being composed, in place of what was composed before or the selection.
+/// `from..to` is the selection within it.
+pub fn Editor.mark(mut e: Editor, text: [u8], from: u64, to: u64) {
+    if !e.marked {
+        if text.len() == 0 { return }
+        let _ = e.delete_to(e.caret)
+        e.mark_from = e.caret
+        e.mark_to = e.caret
+    }
+    splice(mut e.text, e.mark_from, e.mark_to, text)
+    e.marked = text.len() > 0
+    e.mark_to = e.mark_from + text.len()
+    e.anchor = e.mark_from + std.num.min(from, text.len())
+    e.caret = e.mark_from + std.num.min(to, text.len())
+    e.at_line_end = false
+    e.goal = -1.0
+}
+
+/// Drops the composing text.
+fn Editor.unmark(mut e: Editor) {
+    if !e.marked { return }
+    splice(mut e.text, e.mark_from, e.mark_to, [])
+    e.caret = e.mark_from
+    e.anchor = e.mark_from
+    e.marked = false
+}
+
+/// Keeps the composing text as if it had been typed.
+pub fn Editor.commit(mut e: Editor) {
+    if !e.marked { return }
+    let text: Vec<u8> = []
+    text.push_bytes(e.text[e.mark_from..e.mark_to])
+    let anchor = e.anchor
+    let caret = e.caret
+    e.unmark()
+    e.replace(e.caret, e.caret, text)
+    e.anchor = anchor
+    e.caret = caret
+}
+
+/// What an input method settled on: replaces the composing text, or the selection.
+pub fn Editor.settle(mut e: Editor, text: [u8]) {
+    e.unmark()
+    e.insert(text)
+}
+
+/// A letter's kind, for moving by words. Japanese has no spaces, so its scripts count as different.
+fn kind_at(t: [u8], at: u64) -> u32 {
+    let b = t[at]
+    if b < 0x80 {
+        if b <= ' ' { return 0 }
+        return if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' { 2 } else { 1 }
+    }
+    let n: u64 = if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+    if at + n > t.len() { return 1 }
+    let c = (b & (if n == 2 { 0x1fu8 } else if n == 3 { 0x0fu8 } else { 0x07u8 })).to_u32()
+    for k in 1..n { c = (c << 6) | (t[at + k] & 0x3fu8).to_u32() }
+    if c == 0xa0 || c == 0x3000 { 0 }
+    else if c < 0xc0 || (c >= 0x2000 && c < 0x2070) || (c >= 0x3001 && c < 0x3005) || (c >= 0x3008 && c < 0x3040)
+        || (c >= 0xff00 && c < 0xff10) || (c >= 0xff1a && c < 0xff21) { 1 }
+    else if c >= 0x3040 && c < 0x30a0 { 3 }
+    else if (c >= 0x30a0 && c < 0x3100) || (c >= 0xff66 && c < 0xffa0) { 4 }
+    else if c >= 0x3400 && c < 0xa000 { 5 }
+    else { 2 }
+}
+
+pub fn Editor.next(e: Editor, at: u64) -> u64 { std.text.next_grapheme_bytes(e.text, at) }
+pub fn Editor.prev(e: Editor, at: u64) -> u64 { if at == 0 { 0 } else { std.text.prev_grapheme_bytes(e.text, at) } }
+
+/// The end of the word at or after `at`.
+pub fn Editor.word_end(e: Editor, at: u64) -> u64 {
+    let n = e.text.len()
+    let i = at
+    while i < n && kind_at(e.text, i) < 2 { i = e.next(i) }
+    if i >= n { return n }
+    let kind = kind_at(e.text, i)
+    while i < n && kind_at(e.text, i) == kind { i = e.next(i) }
+    i
+}
+
+/// The start of the word at or before `at`.
+pub fn Editor.word_start(e: Editor, at: u64) -> u64 {
+    let i = at
+    while i > 0 && kind_at(e.text, e.prev(i)) < 2 { i = e.prev(i) }
+    if i == 0 { return 0 }
+    let kind = kind_at(e.text, e.prev(i))
+    while i > 0 && kind_at(e.text, e.prev(i)) == kind { i = e.prev(i) }
+    i
+}
+
+/// Selects the run of same-kind letters around `at`, as a double click does.
+pub fn Editor.select_word(mut e: Editor, at: u64) {
+    e.move_to(at, false)
+    let n = e.text.len()
+    if n == 0 { return }
+    let from = if e.caret == n { e.prev(n) } else { e.caret }
+    let to = e.next(from)
+    let kind = kind_at(e.text, from)
+    while from > 0 && e.text[from - 1] != '\n' && kind_at(e.text, e.prev(from)) == kind { from = e.prev(from) }
+    while to < n && e.text[to] != '\n' && kind_at(e.text, to) == kind { to = e.next(to) }
+    e.anchor = from
+    e.caret = to
+}
+
+/// The start and end of the paragraph `at` is in, without its newline.
+pub fn Editor.paragraph(e: Editor, at: u64) -> (u64, u64) {
+    let from = at
+    let to = at
+    while from > 0 && e.text[from - 1] != '\n' { from -= 1 }
+    while to < e.text.len() && e.text[to] != '\n' { to += 1 }
+    (from, to)
+}
+
+/// Converts between byte offsets and the UTF-16 offsets macOS counts in.
+pub fn utf16_len(t: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in t { if b & 0xc0u8 != 0x80u8 { n += if b >= 0xf0u8 { 2 } else { 1 } } }
+    n
+}
+
+pub fn utf16_to_byte(t: [u8], units: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.len() {
+        if t[i] & 0xc0u8 != 0x80u8 {
+            if n >= units { return i }
+            n += if t[i] >= 0xf0u8 { 2 } else { 1 }
+        }
+    }
+    t.len()
+}

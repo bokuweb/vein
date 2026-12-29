@@ -1,0 +1,308 @@
+/// Inputs under `TextSystem.Fixed`: with 10pt text every byte is 5pt wide, and lines are 12pt tall.
+namespace vein
+
+@derive(Copy, Eq) enum Note { Changed, Sent, Root, Inner, Button }
+
+fn no_clip() -> std.sync.Shared<std.sync.Mutex<Vec<u8>>> { std.sync.Shared.new_mutex<Vec<u8>>([]) }
+
+layer Pasteboard: Clipboard {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<u8>>> = no_clip()
+    fn write(text: [u8]) {
+        held.with_mutex(|mut h: Vec<u8>| {
+            h.clear()
+            h.push_bytes(text)
+        })
+    }
+    fn read(mut out: [u8]) -> u64 {
+        held.with_mutex(|mut h: Vec<u8>| -> u64 {
+            if h.len() <= out.len() { for i in 0..h.len() { out[i] = h[i] } }
+            h.len()
+        })
+    }
+}
+
+fn form(mut f: Frame<Note>) {
+    f.begin(200.0, 100.0, 1.0)
+    f.el(col().text_size(10.0).line_height(12.0)) { mut f =>
+        f.on_key("escape", .Root)
+        f.on_key("left", .Root)
+        f.input(1, div().h(20.0).w(50.0), "hint", .Some(.Changed), .Some(.Sent))
+        f.el(div()) { mut f =>
+            f.on_key("escape", .Inner)
+            f.text_area(2, div().w(50.0).max_h(36.0), "", .Some(.Changed), .Some(.Sent))
+        }
+        f.el(div().h(10.0)) { mut f =>
+            f.focusable(3)
+            f.on_click(.Button)
+        }
+    }
+    provide { TextSystem.Fixed } { f.finish() }
+}
+
+fn start(id: u64) -> Frame<Note> {
+    let f = Frame.new<Note>()
+    f.focus(id)
+    form(mut f)
+    f
+}
+
+/// Presses a key, with a frame drawn after it as the app loop does.
+fn hit(mut f: Frame<Note>, name: str) -> Option<Note> needs { Clipboard } {
+    let m = f.press_key(key(name) ?? Key { code: 0 })
+    form(mut f)
+    m
+}
+
+fn typed(mut f: Frame<Note>, text: str) {
+    let _ = f.type_text(text)
+    form(mut f)
+}
+
+fn caret(f: Frame<Note>, id: u64) -> (u64, u64) {
+    for s in f.slots { if s.id == id { return (s.ed.anchor, s.ed.caret) } }
+    (0, 0)
+}
+
+test "key names" {
+    assert key("cmd-shift-k") == .Some(Key { code: 'k', mods: CMD | SHIFT })
+    assert key("alt-left") == .Some(Key { code: KEY_LEFT, mods: ALT })
+    assert key("-") == .Some(Key { code: '-' })
+    assert key("cmd--") == .Some(Key { code: '-', mods: CMD })
+    assert key("nope") == .None
+}
+
+test "typing edits only the focused input, and reports it" {
+    let f = start(0)
+    assert f.type_text("x") == .None
+    f.focus(1)
+    assert f.type_text("a\nb\r\nc") == .Some(.Changed)
+    assert f.value(1) == "a b c"
+    assert f.value(2) == ""
+}
+
+test "deleting takes whole letters and words, in any script" {
+    provide { Pasteboard } {
+        let f = start(1)
+        typed(mut f, "one 東京タワーへ👨‍👩‍👧")
+        assert hit(mut f, "backspace") == .Some(.Changed)
+        assert f.value(1) == "one 東京タワーへ"
+        let _ = hit(mut f, "alt-backspace")
+        assert f.value(1) == "one 東京タワー"
+        let _ = hit(mut f, "alt-backspace")
+        assert f.value(1) == "one 東京"
+        let _ = hit(mut f, "cmd-backspace")
+        assert f.value(1) == ""
+        assert hit(mut f, "backspace") == .None
+    }
+}
+
+test "arrows move and select, and collapse a selection to its side" {
+    provide { Pasteboard } {
+        let f = start(1)
+        typed(mut f, "one two")
+        let _ = hit(mut f, "shift-alt-left")
+        assert caret(f, 1) == (7, 4)
+        let _ = hit(mut f, "left")
+        assert caret(f, 1) == (4, 4)
+        let _ = hit(mut f, "cmd-shift-right")
+        assert caret(f, 1) == (4, 7)
+        typed(mut f, "2")
+        assert f.value(1) == "one 2"
+        let _ = hit(mut f, "ctrl-a")
+        assert caret(f, 1) == (0, 0)
+        let _ = hit(mut f, "ctrl-k")
+        assert f.value(1) == ""
+    }
+}
+
+test "undo takes back a word, redo restores it, and a new edit forgets the redo" {
+    provide { Pasteboard } {
+        let f = start(1)
+        for c in ["a", "b", " ", "c", "d"] { typed(mut f, c) }
+        let _ = hit(mut f, "cmd-z")
+        assert f.value(1) == "ab"
+        let _ = hit(mut f, "cmd-z")
+        assert f.value(1) == ""
+        let _ = hit(mut f, "cmd-shift-z")
+        assert f.value(1) == "ab"
+        typed(mut f, "!")
+        assert hit(mut f, "cmd-shift-z") == .None
+        assert f.value(1) == "ab!"
+        for _i in 0..3 { let _ = hit(mut f, "backspace") }
+        let _ = hit(mut f, "cmd-z")
+        assert f.value(1) == "ab!"
+    }
+}
+
+test "cut, copy and paste" {
+    provide { Pasteboard } {
+        let f = start(1)
+        typed(mut f, "abc")
+        let _ = hit(mut f, "cmd-a")
+        assert hit(mut f, "cmd-c") == .None
+        assert hit(mut f, "cmd-x") == .Some(.Changed)
+        assert f.value(1) == ""
+        let _ = hit(mut f, "cmd-v")
+        let _ = hit(mut f, "cmd-v")
+        assert f.value(1) == "abcabc"
+        let long = Vec.filled<u8>(10000, 'z')
+        Clipboard.write(long)
+        let _ = hit(mut f, "cmd-v")
+        assert f.value(1).len() == 10006
+    }
+}
+
+test "composing text is replaced until it's settled, and is one undo step" {
+    provide { Pasteboard } {
+        let f = start(1)
+        typed(mut f, "a")
+        let _ = f.compose("に", 3, 3)
+        let _ = f.compose("にほん", 0, 9)
+        form(mut f)
+        assert f.value(1) == "aにほん"
+        assert f.ime.marked && f.ime.from == 1 && f.ime.to == 4
+        assert f.type_text("日本") == .Some(.Changed)
+        assert f.value(1) == "a日本"
+        let _ = f.compose("x", 1, 1)
+        let _ = f.compose("", 0, 0)
+        assert f.value(1) == "a日本"
+        // Clicking away keeps what was being composed.
+        let _ = f.compose("ご", 3, 3)
+        f.focus(2)
+        assert f.value(1) == "a日本ご"
+        f.focus(1)
+        form(mut f)
+        let _ = hit(mut f, "cmd-z")
+        assert !f.value(1).ends_with("ご")
+    }
+}
+
+test "the accent popup replaces the letter before the caret, counted in UTF-16" {
+    let f = start(1)
+    typed(mut f, "👍e")
+    let _ = f.type_text("é", 2.0, 3.0)
+    assert f.value(1) == "👍é"
+}
+
+test "a line longer than its input scrolls to the caret" {
+    provide { Pasteboard } {
+        let f = start(1)
+        typed(mut f, "abcdefghijklmnopqrst")
+        // 100pt of text and the caret, in 50pt.
+        assert f.tree.boxes[f.inputs[0].leaf.to_u64()].x == -51.5
+        assert f.ime.x == 48.5
+        let _ = hit(mut f, "home")
+        assert f.tree.boxes[f.inputs[0].leaf.to_u64()].x == 0.0
+        // The box itself keeps its size.
+        assert f.tree.boxes[f.inputs[0].node.to_u64()].w == 50.0
+    }
+}
+
+test "lines: up and down keep the column, and ends stop where a line wraps" {
+    provide { Pasteboard } {
+        let f = start(2)
+        // Ten letters a line: "aaaa bbbb ", "cccc", "", "dd".
+        typed(mut f, "aaaa bbbb cccc\n")
+        assert hit(mut f, "enter") == .Some(.Changed)
+        typed(mut f, "dd")
+        assert f.tree.boxes[f.inputs[1].leaf.to_u64()].h == 48.0
+        assert f.tree.boxes[f.inputs[1].node.to_u64()].h == 36.0
+        // Scrolled so the last line shows.
+        assert f.slots[1].y == 12.0
+        let _ = hit(mut f, "up")
+        assert caret(f, 2).1 == 15
+        let _ = hit(mut f, "up")
+        assert caret(f, 2).1 == 12
+        let _ = hit(mut f, "cmd-right")
+        assert caret(f, 2).1 == 14
+        let _ = hit(mut f, "up")
+        assert caret(f, 2).1 == 4
+        let _ = hit(mut f, "end")
+        assert caret(f, 2).1 == 10
+        assert f.ime.y == 20.0
+        let _ = hit(mut f, "right")
+        let _ = hit(mut f, "left")
+        assert f.ime.y == 32.0
+        let _ = hit(mut f, "cmd-down")
+        assert caret(f, 2).1 == 18
+        assert hit(mut f, "cmd-enter") == .Some(.Sent)
+    }
+}
+
+test "the pointer places the caret, and drags and double clicks select" {
+    let f = start(0)
+    f.focus(1)
+    typed(mut f, "ab cd")
+    f.pointer_down(6.0, 10.0)
+    assert caret(f, 1) == (1, 1)
+    f.pointer_move(18.0, 10.0)
+    assert caret(f, 1) == (1, 4)
+    let _ = f.pointer_up(18.0, 10.0)
+    f.pointer_move(0.0, 10.0)
+    assert caret(f, 1) == (1, 4)
+    f.pointer_down(18.0, 10.0, 2)
+    assert caret(f, 1) == (3, 5)
+    f.pointer_down(18.0, 10.0, 3)
+    assert caret(f, 1) == (0, 5)
+    f.pointer_down(1.0, 10.0)
+    f.pointer_down(24.0, 10.0, 1, true)
+    assert caret(f, 1) == (0, 5)
+}
+
+test "keys go to the input first, then outwards from the focus" {
+    provide { Pasteboard } {
+        let f = start(0)
+        assert hit(mut f, "left") == .Some(.Root)
+        assert hit(mut f, "escape") == .Some(.Root)
+        f.focus(1)
+        form(mut f)
+        assert hit(mut f, "left") == .None
+        assert hit(mut f, "escape") == .Some(.Root)
+        assert hit(mut f, "enter") == .Some(.Sent)
+        f.focus(2)
+        form(mut f)
+        assert hit(mut f, "escape") == .Some(.Inner)
+    }
+}
+
+test "tab goes round, clicks focus, and space presses a focused button" {
+    provide { Pasteboard } {
+        let f = start(0)
+        for id in [1u64, 2, 3, 1] {
+            let _ = hit(mut f, "tab")
+            assert f.focused == id
+        }
+        let _ = hit(mut f, "shift-tab")
+        assert f.focused == 3
+        assert hit(mut f, "space") == .Some(.Button)
+        f.pointer_down(5.0, 5.0)
+        assert f.focused == 1
+        // Nothing there takes the focus.
+        f.pointer_down(150.0, 90.0)
+        assert f.focused == 1
+    }
+}
+
+test "painting: selection behind the text, underline and caret over it" {
+    let f = start(1)
+    typed(mut f, "ab")
+    assert f.scene.insts.len() == 3
+    assert f.scene.insts[2].kind == KIND_QUAD
+    f.slots[0].ed.select_all()
+    form(mut f)
+    assert f.scene.insts.len() == 3
+    assert f.scene.insts[0].color == f.selection.rgba
+    f.active = false
+    f.slots[0].ed.move_to(0, false)
+    form(mut f)
+    assert f.scene.insts.len() == 2
+}
+
+test "a warm frame with a focused input doesn't allocate" {
+    let f = start(1)
+    typed(mut f, "abc")
+    form(mut f)
+    let before = std.perf.heap_allocs()
+    form(mut f)
+    assert std.perf.heap_allocs() == before
+}

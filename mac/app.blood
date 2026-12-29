@@ -15,28 +15,72 @@ pub fn upload<Msg>(mut f: vein.Frame<Msg>) needs { Host } {
     }
 }
 
-/// Opens a window and runs until it's closed. Returns 0, or 2 if there's no window or GPU.
+const BLINK_NS: u64 = 500000000
+
+/// Opens a window and runs until it's closed. Returns 0, or 2 if there's no window or GPU. `on` also
+/// gets the frame, to read and set inputs and move the focus.
 pub fn run<S, Msg: std.Clone + std.Storable>(
     title: str, w: f32, h: f32, move state: S
-    draw: (S, mut vein.Frame<Msg>) -> (), on: (mut S, move Msg) -> () from {}
-) -> u8 needs { Host, vein.TextSystem } {
+    draw: (S, mut vein.Frame<Msg>) -> (), on: (mut S, mut vein.Frame<Msg>, move Msg) -> () from {}
+) -> u8 needs { Host, vein.TextSystem, vein.Clipboard } {
     if Host.open(w, h, title) == 0 { return 2 }
     let f = vein.Frame.new<Msg>()
+    f.active = false
     let size: [f32; 3] = [w, h, 1.0]
     let events = Vec.filled<Event>(64, Event { kind: 0, mods: 0, x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, code: 0, pad: 0 })
+    let text = Vec.filled<u8>(4096, 0)
     let dirty = true
+    let over_text = false
+    let blinked = std.perf.now_ns()
     while true {
-        let n = Host.poll(mut events, if dirty { 0 } else { 1000 })
+        let blinks = f.ime.on && f.active
+        let n = Host.poll(mut events, if dirty { 0 } else if blinks { 100 } else { 1000 })
+        let len = Host.text(mut text)
+        if len > text.len() {
+            text = Vec.filled<u8>(len, 0)
+            let _ = Host.text(mut text)
+        }
         for i in 0..n.to_u64() {
             let e = events[i]
-            if e.kind == EV_CLOSE { return 0 }
-            if e.kind == EV_DOWN { f.pointer_down(e.x, e.y) }
-            if e.kind == EV_UP && f.pointer_up(e.x, e.y) is .Some(msg) { on(mut state, msg.clone()) }
-            if e.kind == EV_MOVE {
-                f.pointer.x = e.x
-                f.pointer.y = e.y
+            let at = e.code.to_u64()
+            let msg: Option<Msg> = match e.kind {
+                EV_CLOSE => return 0,
+                EV_DOWN => {
+                    f.pointer_down(e.x, e.y, e.code, e.mods & vein.SHIFT != 0u32)
+                    .None
+                }
+                EV_UP => f.pointer_up(e.x, e.y),
+                EV_MOVE => {
+                    f.pointer_move(e.x, e.y)
+                    .None
+                }
+                EV_WHEEL => {
+                    let _ = f.wheel(e.x, e.y, e.dy)
+                    .None
+                }
+                EV_KEY => f.press_key(vein.Key { code: e.code, mods: e.mods }),
+                EV_TEXT => f.type_text(text[at..at + e.pad.to_u64()], e.x, e.y),
+                EV_MARK => f.compose(text[at..at + e.pad.to_u64()], e.dx.to_u64(), e.dy.to_u64(), e.x, e.y),
+                EV_UNMARK => {
+                    f.end_compose()
+                    .None
+                }
+                EV_ACTIVE => {
+                    f.active = e.code == 1
+                    .None
+                }
+                _ => .None,
             }
-            if e.kind == EV_WHEEL { let _ = f.wheel(e.x, e.y, e.dy) }
+            if msg is .Some(m) { on(mut state, mut f, m) }
+            if e.kind != EV_MOVE && e.kind != EV_WHEEL {
+                f.caret_on = true
+                blinked = std.perf.now_ns()
+            }
+            dirty = true
+        }
+        if blinks && std.perf.now_ns() - blinked >= BLINK_NS {
+            f.caret_on = !f.caret_on
+            blinked = std.perf.now_ns()
             dirty = true
         }
         if !dirty { continue }
@@ -45,6 +89,11 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
         draw(state, mut f)
         f.finish()
         upload(mut f)
+        Host.ime(if f.ime.on { 1 } else { 0 }, if f.ime.marked { 1 } else { 0 }, f.ime.x, f.ime.y, f.ime.h, f.ime.from, f.ime.to)
+        if f.over_input() != over_text {
+            over_text = !over_text
+            Host.cursor(if over_text { 1 } else { 0 })
+        }
         let shown = Host.present(f.scene.insts) == 1
         // A full atlas leaves glyphs out, so draw again with a fresh one.
         dirty = f.runs.full || !shown
