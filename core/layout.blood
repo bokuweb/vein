@@ -347,6 +347,8 @@ fn heights_up(mut t: Tree, runs: Runs) {
             let room = b.w - hpad(s)
             let lines: u32 = 1
             if run.width > room + 0.01 || run.breaks { lines = runs.count_lines(leaf.run, room) }
+            // A caret after a last newline needs a line to be on.
+            if leaf.input != NONE && runs.trails(leaf.run) { lines += 1 }
             t.texts[node.text.to_u64()].lines = lines
             b.max_h = lines.to_f32() * line_height(s.text)
             b.fit_h = b.max_h

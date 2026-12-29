@@ -70,8 +70,8 @@ pub fn Scene.hit(mut sc: Scene, mut t: Tree, w: f32, h: f32, mx: f32, my: f32) -
 fn snap(v: f32) -> f32 { (v + 0.5).floor() }
 
 /// Appends the frame's instances in paint order. `hover` is `hit`'s answer: that node and its
-/// ancestors use their `hover_bg`.
-pub fn Scene.paint(mut sc: Scene, t: Tree, runs: Runs, scale: f32, hover: u32) {
+/// ancestors use their `hover_bg`. `focus` is the node with the keyboard focus.
+pub fn Scene.paint(mut sc: Scene, t: Tree, runs: Runs, scale: f32, hover: u32, focus: u32 = NONE) {
     sc.insts.clear()
     let i: u64 = 0
     let n = t.nodes.len()
@@ -101,21 +101,36 @@ pub fn Scene.paint(mut sc: Scene, t: Tree, runs: Runs, scale: f32, hover: u32) {
         }
         let hovered = !s.hover_bg.is_clear() && hover != NONE && hover.to_u64() >= i && hover < node.end
         let bg = if hovered { s.hover_bg } else { s.bg }
-        let edged = s.border > 0.0 && !s.border_color.is_clear()
+        let edge = if focus.to_u64() == i && !s.focus_color.is_clear() { s.focus_color } else { s.border_color }
+        let edged = s.border > 0.0 && !edge.is_clear()
         if (!bg.is_clear() || edged) && x1 > x0 && y1 > y0
             && b.x < c.x1 && b.x + b.w > c.x0 && b.y < c.y1 && b.y + b.h > c.y0 {
             let short = fmin(x1 - x0, y1 - y0)
             sc.insts.push(Inst {
                 rect: vec4(x0, y0, x1 - x0, y1 - y0)
-                clip, uv: [0, 0, 0, 0], color: bg.rgba, border_color: s.border_color.rgba, kind: KIND_QUAD
+                clip, uv: [0, 0, 0, 0], color: bg.rgba, border_color: edge.rgba, kind: KIND_QUAD
                 radius: fmin(s.radius * scale, short * 0.5)
                 border: if edged { fmax(snap(s.border * scale), 1.0) } else { 0.0 }, blur: 0.0
             })
         }
         if node.text != NONE && b.y < c.y1 && b.y + b.h > c.y0 {
-            sc.text(t.texts[node.text.to_u64()], runs, s, b, clip, scale)
+            let leaf = t.texts[node.text.to_u64()]
+            sc.decos(t, leaf, false, clip, scale)
+            sc.text(leaf, runs, s, b, clip, scale)
+            sc.decos(t, leaf, true, clip, scale)
         }
         i += 1
+    }
+}
+
+fn Scene.decos(mut sc: Scene, t: Tree, leaf: TextLeaf, over: bool, clip: simd<f32, 4>, scale: f32) {
+    for i in leaf.deco_from.to_u64()..leaf.deco_to.to_u64() {
+        let d = t.decos[i]
+        if d.over != over { continue }
+        sc.insts.push(Inst {
+            rect: vec4(snap(d.x * scale), snap(d.y * scale), fmax(snap(d.w * scale), 1.0), fmax(snap(d.h * scale), 1.0))
+            clip, uv: [0, 0, 0, 0], color: d.color.rgba, border_color: 0, kind: KIND_QUAD, radius: 0.0, border: 0.0, blur: 0.0
+        })
     }
 }
 
@@ -126,13 +141,21 @@ fn Scene.text(mut sc: Scene, leaf: TextLeaf, runs: Runs, s: Style, b: LBox, clip
     let top = (b.y + s.pad.t + s.border) * scale + (lh - run.ascent - run.descent) * 0.5 + run.ascent
     let room = (b.w - hpad(s)) * scale + 0.01
     let at: u32 = 0
+    let clip_y0 = std.simd.f32x4.to_array(clip)[1]
+    let clip_y1 = std.simd.f32x4.to_array(clip)[3]
     for line in 0..leaf.lines {
-        let end = if leaf.lines == 1 { run.count } else { runs.line_end(run, at, room) }
         if at >= run.count { return }
+        let end = if leaf.lines == 1 { run.count } else { runs.line_end(run, at, room) }
         let base = run.glyphs.to_u64()
         // Moving a line by whole pixels keeps the subpixel positions its glyphs were drawn at.
         let ox = left - (if at == 0 { 0.0f32 } else { runs.glyphs[base + at.to_u64()].x.floor() })
         let oy = snap(top + line.to_f32() * lh)
+        // Long text in a scrolled box: lines well outside the clip needn't be drawn.
+        if oy > clip_y1 + lh { return }
+        if oy < clip_y0 - lh {
+            at = end
+            continue
+        }
         for g in runs.glyphs[base + at.to_u64()..base + end.to_u64()] {
             if g.kind == NONE { continue }
             sc.insts.push(Inst {

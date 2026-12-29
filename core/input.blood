@@ -1,0 +1,562 @@
+/// Keyboard focus, key bindings and text inputs.
+namespace vein
+
+/// A key with the modifiers held: `code` is the character it types without them, or one of the
+/// `KEY_` codes.
+@derive(Copy, Eq, Show)
+pub struct Key { code: u32, mods: u32 = 0 }
+
+pub const SHIFT: u32 = 2
+pub const CTRL: u32 = 4
+pub const ALT: u32 = 8
+pub const CMD: u32 = 16
+
+pub const KEY_TAB: u32 = 9
+pub const KEY_ENTER: u32 = 13
+pub const KEY_ESCAPE: u32 = 27
+pub const KEY_SPACE: u32 = 32
+pub const KEY_BACKSPACE: u32 = 127
+pub const KEY_UP: u32 = 0xf700
+pub const KEY_DOWN: u32 = 0xf701
+pub const KEY_LEFT: u32 = 0xf702
+pub const KEY_RIGHT: u32 = 0xf703
+pub const KEY_DELETE: u32 = 0xf728
+pub const KEY_HOME: u32 = 0xf729
+pub const KEY_END: u32 = 0xf72b
+pub const KEY_PAGE_UP: u32 = 0xf72c
+pub const KEY_PAGE_DOWN: u32 = 0xf72d
+
+/// The system clipboard.
+pub service Clipboard {
+    fn write(text: [u8])
+    /// Copies the clipboard's text to `out` and returns its length. If that's more than `out`
+    /// holds, nothing is written and the caller retries with room.
+    fn read(mut out: [u8]) -> u64
+}
+
+/// Reads a key as gpui writes them: `"cmd-shift-k"`, `"enter"`, `"alt-left"`.
+pub fn key(name: str) -> Option<Key> {
+    let k = Key { code: 0 }
+    let rest = name
+    while true {
+        let (mods, n): (u32, u64) = if rest.starts_with("cmd-") { (CMD, 4) }
+            else if rest.starts_with("shift-") { (SHIFT, 6) }
+            else if rest.starts_with("ctrl-") { (CTRL, 5) }
+            else if rest.starts_with("alt-") { (ALT, 4) }
+            else { (0, 0) }
+        if n == 0 { break }
+        k.mods = k.mods | mods
+        rest = rest[n..rest.len()]
+    }
+    k.code = match rest {
+        "tab" => KEY_TAB, "enter" => KEY_ENTER, "escape" => KEY_ESCAPE, "space" => KEY_SPACE
+        "backspace" => KEY_BACKSPACE, "delete" => KEY_DELETE
+        "up" => KEY_UP, "down" => KEY_DOWN, "left" => KEY_LEFT, "right" => KEY_RIGHT
+        "home" => KEY_HOME, "end" => KEY_END, "pageup" => KEY_PAGE_UP, "pagedown" => KEY_PAGE_DOWN
+        _ => {
+            if rest.len() == 0 || std.text.scalar_len(rest.byte(0)) != rest.len() { return .None }
+            std.text.scalar_at(rest, 0)
+        }
+    }
+    .Some(k)
+}
+
+@derive(Copy)
+struct Focusable { node: u32, id: u64 }
+
+struct Binding<Msg> { node: u32, key: Key, msg: Msg }
+
+/// An input in the current frame.
+struct InputBox<Msg> {
+    node: u32
+    /// Its text's node.
+    leaf: u32
+    slot: u32
+    multiline: bool
+    change: Option<Msg>
+    submit: Option<Msg>
+}
+
+/// An input's state, kept between frames under its id.
+struct Slot {
+    id: u64
+    ed: Editor = Editor {}
+    /// How far the text is scrolled within the box.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// The caret moved, so the next frame scrolls to it.
+    reveal: bool = false
+}
+
+/// What the input method needs to know about the focused input: `on` is false when there's none.
+@derive(Copy)
+pub struct ImeState {
+    on: bool = false
+    marked: bool = false
+    /// The caret, in logical pixels.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    h: f32 = 0.0
+    /// The selection in UTF-16 units.
+    from: u32 = 0
+    to: u32 = 0
+}
+
+enum Did { No, Moved, Changed }
+
+fn Frame.slot<Msg>(mut f: Frame<Msg>, id: u64) -> u64 {
+    for i in 0..f.slots.len() { if f.slots[i].id == id { return i } }
+    f.slots.push(Slot { id })
+    f.slots.len() - 1
+}
+
+/// Lets the enclosing element take the keyboard focus, by click, Tab or `Frame.focus`. `id` must be
+/// non-zero and unique in the window; `input` ids count too.
+pub fn Frame.focusable<Msg>(mut f: Frame<Msg>, id: u64) {
+    let node = f.tree.current()
+    f.focusables.push(Focusable { node, id })
+}
+
+/// Sends `msg` when `name`, such as `"cmd-k"`, is pressed while the enclosing element or something in
+/// it has the focus. Bindings on the root always count. The innermost binding wins, after the keys a
+/// focused input edits with.
+pub fn Frame.on_key<Msg>(mut f: Frame<Msg>, name: str, move msg: Msg) {
+    let node = f.tree.current()
+    if key(name) is .Some(k) { f.bindings.push(Binding<Msg> { node, key: k, msg }) }
+}
+
+/// Moves the focus to `id`, or nowhere when it's 0.
+pub fn Frame.focus<Msg>(mut f: Frame<Msg>, id: u64) {
+    if id == f.focused { return }
+    let was = f.focused
+    if was != 0 { for i in 0..f.slots.len() { if f.slots[i].id == was { f.slots[i].ed.commit() } } }
+    f.focused = id
+    f.caret_on = true
+    f.drag = false
+}
+
+@inline
+pub fn Frame.is_focused<Msg>(f: Frame<Msg>, id: u64) -> bool { f.focused == id }
+
+/// The text of input `id`.
+pub fn Frame.value<Msg>(f: Frame<Msg>, id: u64) -> str {
+    for i in 0..f.slots.len() { if f.slots[i].id == id { return f.slots[i].ed.text.to_str() ?? "" } }
+    ""
+}
+
+/// Replaces the text of input `id` and forgets its undo history.
+pub fn Frame.set_value<Msg>(mut f: Frame<Msg>, id: u64, text: str) {
+    let k = f.slot(id)
+    let ed = Editor {}
+    ed.text.push_str(text)
+    ed.caret = text.len()
+    ed.anchor = ed.caret
+    f.slots[k] = Slot { id, ed, reveal: true }
+}
+
+/// A one-line text input. The frame keeps its text under `id`: see `value` and `set_value`. It
+/// doesn't size itself to its text, so give it a width or let it flex. `change` is sent after every
+/// edit and `submit` on Enter.
+pub fn Frame.input<Msg>(mut f: Frame<Msg>, id: u64, move s: Style, hint: str = "", move change: Option<Msg> = .None, move submit: Option<Msg> = .None) {
+    s.dir = .Row
+    s.align = .Center
+    f.edit_box(id, s, hint, false, change, submit)
+}
+
+/// A text input with several lines, as tall as its text unless `s` limits it. Enter starts a new line
+/// and ⌘Enter sends `submit`.
+pub fn Frame.text_area<Msg>(mut f: Frame<Msg>, id: u64, move s: Style, hint: str = "", move change: Option<Msg> = .None, move submit: Option<Msg> = .None) {
+    s.dir = .Block
+    f.edit_box(id, s, hint, true, change, submit)
+}
+
+fn Frame.edit_box<Msg>(mut f: Frame<Msg>, id: u64, move s: Style, hint: str, multiline: bool, move change: Option<Msg>, move submit: Option<Msg>) {
+    s.clip = true
+    let slot = f.slot(id)
+    f.tree.begin(s)
+    let node = f.tree.current()
+    f.focusables.push(Focusable { node, id })
+    let leaf = f.tree.nodes.len().to_u32()
+    if f.slots[slot].ed.text.len() == 0 {
+        let color = f.tree.styles[node.to_u64()].text.color.fade(0.45)
+        f.tree.text(Style { shrink: 0.0 }.text_color(color), hint)
+    } else {
+        f.tree.text(Style { shrink: 0.0 }, f.slots[slot].ed.text)
+    }
+    let k = f.tree.texts.len() - 1
+    f.tree.texts[k].input = f.inputs.len().to_u32()
+    f.tree.finish()
+    f.inputs.push(InputBox<Msg> { node, leaf, slot: slot.to_u32(), multiline, change, submit })
+}
+
+/// The index in `inputs` of the focused one, if it's in this frame.
+fn Frame.focused_input<Msg>(f: Frame<Msg>) -> Option<u64> {
+    if f.focused == 0 { return .None }
+    for i in 0..f.inputs.len() { if f.slots[f.inputs[i].slot.to_u64()].id == f.focused { return .Some(i) } }
+    .None
+}
+
+/// The node with the focus, or `NONE`.
+fn Frame.focus_node<Msg>(f: Frame<Msg>) -> u32 {
+    if f.focused == 0 { return NONE }
+    for x in f.focusables { if x.id == f.focused { return x.node } }
+    NONE
+}
+
+/// Scrolls each input to its caret, moves its text there, and works out what to paint around it.
+fn Frame.place_inputs<Msg>(mut f: Frame<Msg>) {
+    f.tree.decos.clear()
+    f.ime = ImeState {}
+    for i in 0..f.inputs.len() {
+        let k = f.inputs[i].slot.to_u64()
+        let n = f.inputs[i].node.to_u64()
+        let li = f.inputs[i].leaf.to_u64()
+        let s = f.tree.styles[n]
+        let b = f.tree.boxes[n]
+        let t = f.tree.boxes[li]
+        let leaf = f.tree.texts[f.tree.nodes[li].text.to_u64()]
+        let lh = line_height(f.tree.styles[li].text)
+        let empty = f.slots[k].ed.text.len() == 0
+        let focused = f.slots[k].id == f.focused
+        let view_w = fmax(b.w - hpad(s), 0.0)
+        let view_h = fmax(b.h - vpad(s), 0.0)
+        let caret = if empty { Spot { line: 0, x: 0.0 } } else { f.runs.spot(leaf.run, t.w, f.slots[k].ed.caret, f.slots[k].ed.at_line_end) }
+        // The space a wrapped line ends with may hang past the edge; the caret doesn't follow it.
+        if f.inputs[i].multiline { caret.x = fmin(caret.x, view_w - CARET_W) }
+        let cy = caret.line.to_f32() * lh
+        let x = f.slots[k].x
+        let y = f.slots[k].y
+        if f.slots[k].reveal {
+            x = fmin(fmax(x, caret.x + CARET_W - view_w), caret.x)
+            y = fmin(fmax(y, cy + lh - view_h), cy)
+            f.slots[k].reveal = false
+        }
+        let text_w = if empty { 0.0 } else { t.w + CARET_W }
+        x = if f.inputs[i].multiline { 0.0 } else { limit(x, 0.0, fmax(text_w - view_w, 0.0)) }
+        y = if f.inputs[i].multiline { limit(y, 0.0, fmax(t.h - view_h, 0.0)) } else { 0.0 }
+        f.slots[k].x = x
+        f.slots[k].y = y
+        f.tree.boxes[li].x = t.x - x
+        f.tree.boxes[li].y = t.y - y
+        if !focused { continue }
+        let left = t.x - x
+        let top = t.y - y
+        let from = f.tree.decos.len().to_u32()
+        if !empty {
+            let a = f.slots[k].ed.from()
+            let z = f.slots[k].ed.to()
+            if a != z { f.stripe(leaf.run, t.w, a, z, left, top, lh, 0.0, lh, f.selection, false) }
+            if f.slots[k].ed.marked {
+                f.stripe(leaf.run, t.w, f.slots[k].ed.mark_from, f.slots[k].ed.mark_to, left, top, lh, lh - 2.0, 1.0, f.tree.styles[li].text.color, true)
+            }
+        }
+        if f.caret_on && f.active && f.slots[k].ed.anchor == f.slots[k].ed.caret {
+            f.tree.decos.push(Deco { x: left + caret.x, y: top + cy, w: CARET_W, h: lh, color: s.text.color, over: true })
+        }
+        let at = f.tree.nodes[li].text.to_u64()
+        f.tree.texts[at].deco_from = from
+        f.tree.texts[at].deco_to = f.tree.decos.len().to_u32()
+        f.ime = ImeState {
+            on: true, marked: f.slots[k].ed.marked, x: left + caret.x, y: top + cy, h: lh
+            from: utf16_len(f.slots[k].ed.text[0..f.slots[k].ed.from()]).to_u32()
+            to: utf16_len(f.slots[k].ed.text[0..f.slots[k].ed.to()]).to_u32()
+        }
+    }
+}
+
+const CARET_W: f32 = 1.5
+
+/// Adds a rectangle per line behind or over the letters `a..z`.
+fn Frame.stripe<Msg>(mut f: Frame<Msg>, run: u32, w: f32, a: u64, z: u64, left: f32, top: f32, lh: f32, dy: f32, h: f32, color: Color, over: bool) {
+    let from = f.runs.spot(run, w, a, false)
+    let to = f.runs.spot(run, w, z, true)
+    for line in from.line..to.line + 1 {
+        let x0 = if line == from.line { from.x } else { 0.0 }
+        let x1 = if line == to.line { to.x } else { f.runs.line_width(run, w, line) + 4.0 }
+        if x1 > x0 { f.tree.decos.push(Deco { x: left + x0, y: top + line.to_f32() * lh + dy, w: x1 - x0, h, color, over }) }
+    }
+}
+
+/// The byte offset under a point in input `i`, as last laid out.
+fn Frame.byte_under<Msg>(f: Frame<Msg>, i: u64, x: f32, y: f32) -> (u64, bool) {
+    if f.slots[f.inputs[i].slot.to_u64()].ed.text.len() == 0 { return (0, false) }
+    let li = f.inputs[i].leaf.to_u64()
+    let b = f.tree.boxes[li]
+    let row = (y - b.y) / line_height(f.tree.styles[li].text)
+    let line = if f.inputs[i].multiline && row > 0.0 { row.to_u32() } else { 0u32 }
+    if f.inputs[i].multiline && row < 0.0 { return (0, false) }
+    f.runs.byte_at(f.tree.texts[f.tree.nodes[li].text.to_u64()].run, b.w, line, x - b.x)
+}
+
+/// Puts the caret of input `i` under a point.
+fn Frame.caret_to<Msg>(mut f: Frame<Msg>, i: u64, x: f32, y: f32, extend: bool) {
+    let (at, line_end) = f.byte_under(i, x, y)
+    let k = f.inputs[i].slot.to_u64()
+    f.slots[k].ed.move_to(at, extend)
+    f.slots[k].ed.at_line_end = line_end
+    f.slots[k].reveal = true
+    f.caret_on = true
+}
+
+/// Focuses what's under the pointer, and starts selecting if that's an input.
+fn Frame.press_focus<Msg>(mut f: Frame<Msg>, x: f32, y: f32, clicks: u32, shift: bool) {
+    f.drag = false
+    let node = f.scene.hit(mut f.tree, f.w, f.h, x, y)
+    let id: u64 = 0
+    while node != NONE && id == 0 {
+        for c in f.focusables { if c.node == node { id = c.id } }
+        node = f.tree.nodes[node.to_u64()].parent
+    }
+    // Like gpui, a click on something that can't take the focus leaves it where it is.
+    if id == 0 { return }
+    let same = f.focused == id
+    f.focus(id)
+    let .Some(i) = f.focused_input() else { return }
+    let k = f.inputs[i].slot.to_u64()
+    if clicks >= 3 {
+        let (from, to) = f.slots[k].ed.paragraph(f.slots[k].ed.caret)
+        f.slots[k].ed.move_to(from, false)
+        f.slots[k].ed.move_to(to, true)
+    } else if clicks == 2 {
+        let (at, _end) = f.byte_under(i, x, y)
+        f.slots[k].ed.select_word(at)
+    } else {
+        f.caret_to(i, x, y, shift && same)
+        f.drag = true
+    }
+}
+
+/// The message to send for what happened to input `i`.
+fn Frame.after_edit<Msg: std.Clone>(mut f: Frame<Msg>, i: u64, did: Did) -> Option<Msg> {
+    f.caret_on = true
+    f.slots[f.inputs[i].slot.to_u64()].reveal = true
+    if did is .Changed && f.inputs[i].change is .Some(m) { .Some(m.clone()) } else { .None }
+}
+
+/// Types `text` into the focused input. `from..to`, in UTF-16 units, says what to replace when the
+/// system asks for that, as the accent popup does; otherwise `from` is negative.
+pub fn Frame.type_text<Msg: std.Clone>(mut f: Frame<Msg>, text: [u8], from: f32 = -1.0, to: f32 = -1.0) -> Option<Msg> {
+    let .Some(i) = f.focused_input() else { return .None }
+    let k = f.inputs[i].slot.to_u64()
+    if from >= 0.0 && !f.slots[k].ed.marked { f.select_utf16(k, from, to) }
+    let clean = cleaned(text, f.inputs[i].multiline)
+    if clean.len() == 0 && !f.slots[k].ed.marked { return .None }
+    f.slots[k].ed.settle(clean)
+    f.after_edit(i, .Changed)
+}
+
+/// Shows text an input method is still composing; `a..b` is the selection within it, in bytes.
+pub fn Frame.compose<Msg: std.Clone>(mut f: Frame<Msg>, text: [u8], a: u64, b: u64, from: f32 = -1.0, to: f32 = -1.0) -> Option<Msg> {
+    let .Some(i) = f.focused_input() else { return .None }
+    let k = f.inputs[i].slot.to_u64()
+    if from >= 0.0 && !f.slots[k].ed.marked { f.select_utf16(k, from, to) }
+    f.slots[k].ed.mark(text, a, b)
+    f.after_edit(i, .Changed)
+}
+
+/// Keeps the composing text as it is.
+pub fn Frame.end_compose<Msg>(mut f: Frame<Msg>) {
+    if f.focused_input() is .Some(i) { f.slots[f.inputs[i].slot.to_u64()].ed.commit() }
+}
+
+fn Frame.select_utf16<Msg>(mut f: Frame<Msg>, k: u64, from: f32, to: f32) {
+    let a = utf16_to_byte(f.slots[k].ed.text, from.to_u64())
+    let b = utf16_to_byte(f.slots[k].ed.text, fmax(to, from).to_u64())
+    f.slots[k].ed.move_to(a, false)
+    f.slots[k].ed.move_to(b, true)
+}
+
+/// Text fit for an input: no control characters, and one line unless `multiline`.
+fn cleaned(text: [u8], multiline: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text[i]
+        if c == '\n' || c == '\r' {
+            if c == '\n' && i > 0 && text[i - 1] == '\r' { continue }
+            out.push(if multiline { '\n' } else { ' ' })
+        } else if c == '\t' || (c >= ' ' && c != 0x7f) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Handles a key press: the focused input first, then bindings from the focused element outwards,
+/// then Tab, and Enter or Space on something clickable.
+pub fn Frame.press_key<Msg: std.Clone>(mut f: Frame<Msg>, k: Key) -> Option<Msg> needs { Clipboard } {
+    let input = f.focused_input()
+    if input is .Some(i) {
+        let submits = k.code == KEY_ENTER && k.mods == (if f.inputs[i].multiline { CMD } else { 0u32 })
+        if submits && f.inputs[i].submit is .Some(m) { return .Some(m.clone()) }
+        let did = f.edit_key(i, k)
+        if !(did is .No) { return f.after_edit(i, did) }
+    }
+    let node = f.focus_node()
+    if node == NONE && f.tree.nodes.len() > 0 { node = 0 }
+    let at = node
+    while at != NONE {
+        for i in 0..f.bindings.len() { if f.bindings[i].node == at && f.bindings[i].key == k { return .Some(f.bindings[i].msg.clone()) } }
+        at = f.tree.nodes[at.to_u64()].parent
+    }
+    if k.code == KEY_TAB && k.mods & (CMD | CTRL | ALT) == 0u32 {
+        f.focus_step(k.mods & SHIFT == 0u32)
+    } else if input is .None && f.focused != 0 && k.mods == 0 && (k.code == KEY_ENTER || k.code == KEY_SPACE) {
+        for i in 0..f.clicks.len() { if f.clicks[i].node == node { return .Some(f.clicks[i].msg.clone()) } }
+    }
+    .None
+}
+
+/// Moves the focus to the next or previous focusable element, wrapping around.
+pub fn Frame.focus_step<Msg>(mut f: Frame<Msg>, forward: bool) {
+    let n = f.focusables.len()
+    if n == 0 { return }
+    let here = f.focus_node()
+    let best: Option<Focusable> = .None
+    let wrap = f.focusables[0]
+    for x in f.focusables {
+        if forward {
+            if x.node < wrap.node { wrap = x }
+            if (here == NONE || x.node > here) && (if best is .Some(b) { x.node < b.node } else { true }) { best = .Some(x) }
+        } else {
+            if x.node > wrap.node { wrap = x }
+            if here != NONE && x.node < here && (if best is .Some(b) { x.node > b.node } else { true }) { best = .Some(x) }
+        }
+    }
+    let to = best ?? wrap
+    f.focus(to.id)
+    if f.focused_input() is .Some(i) {
+        let k = f.inputs[i].slot.to_u64()
+        f.slots[k].ed.select_all()
+        f.slots[k].reveal = true
+    }
+}
+
+/// The keys an input edits with, as native macOS text fields use them.
+fn Frame.edit_key<Msg>(mut f: Frame<Msg>, i: u64, k: Key) -> Did needs { Clipboard } {
+    let s = f.inputs[i].slot.to_u64()
+    let multi = f.inputs[i].multiline
+    let shift = k.mods & SHIFT != 0u32
+    let mods = k.mods & (CMD | CTRL | ALT)
+    let caret = f.slots[s].ed.caret
+    let bare = mods == 0
+    let some = f.slots[s].ed.anchor != caret
+    // ⌃-letters are the Emacs keys every macOS text field has.
+    let code = if mods != CTRL { k.code } else {
+        match k.code { 'a' => KEY_HOME, 'e' => KEY_END, 'b' => KEY_LEFT, 'f' => KEY_RIGHT, 'p' => KEY_UP, 'n' => KEY_DOWN, 'h' => KEY_BACKSPACE, 'd' => KEY_DELETE, 'k' => 'k', _ => 0 }
+    }
+    if mods == CTRL {
+        if code == 0 || k.code >= 0xf700u32 { return .No }
+        if code == 'k' {
+            let (_from, to) = f.slots[s].ed.paragraph(caret)
+            return if f.slots[s].ed.delete_to(if to == caret { f.slots[s].ed.next(caret) } else { to }) { .Changed } else { .Moved }
+        }
+        bare = true
+    }
+    if mods == CMD {
+        match k.code {
+            'a' => { f.slots[s].ed.select_all(); return .Moved }
+            'c' | 'x' => {
+                if !some { return .Moved }
+                Clipboard.write(f.slots[s].ed.text[f.slots[s].ed.from()..f.slots[s].ed.to()])
+                return if k.code == 'x' && f.slots[s].ed.delete_to(caret) { .Changed } else { .Moved }
+            }
+            'v' => {
+                let text = Vec.filled<u8>(4096, 0)
+                let n = Clipboard.read(mut text)
+                if n > text.len() {
+                    text = Vec.filled<u8>(n, 0)
+                    n = std.num.min(Clipboard.read(mut text), text.len())
+                }
+                let clean = cleaned(text[0..n], multi)
+                if clean.len() == 0 { return .Moved }
+                f.slots[s].ed.insert(clean)
+                f.slots[s].ed.joins = false
+                return .Changed
+            }
+            'z' => return if (if shift { f.slots[s].ed.redo() } else { f.slots[s].ed.undo() }) { .Changed } else { .Moved }
+            _ => {}
+        }
+    }
+    if mods != 0 && mods != CMD && mods != ALT && mods != CTRL { return .No }
+    let to = caret
+    match code {
+        KEY_LEFT => {
+            if bare && some && !shift { to = f.slots[s].ed.from() }
+            else if bare { to = f.slots[s].ed.prev(caret) }
+            else if mods == ALT { to = f.slots[s].ed.word_start(caret) }
+            else { to = f.line_edge(i, false).0 }
+        }
+        KEY_RIGHT => {
+            if bare && some && !shift { to = f.slots[s].ed.to() }
+            else if bare { to = f.slots[s].ed.next(caret) }
+            else if mods == ALT { to = f.slots[s].ed.word_end(caret) }
+            else {
+                let (at, wraps) = f.line_edge(i, true)
+                f.slots[s].ed.move_to(at, shift)
+                f.slots[s].ed.at_line_end = wraps
+                return .Moved
+            }
+        }
+        KEY_HOME => to = f.line_edge(i, false).0,
+        KEY_END => {
+            let (at, wraps) = f.line_edge(i, true)
+            f.slots[s].ed.move_to(at, shift)
+            f.slots[s].ed.at_line_end = wraps
+            return .Moved
+        }
+        KEY_UP | KEY_DOWN => {
+            if !multi { return .No }
+            if mods == CMD { to = if code == KEY_UP { 0 } else { f.slots[s].ed.text.len() } }
+            else if bare { return f.vertical(i, code == KEY_DOWN, shift) }
+            else { return .No }
+        }
+        KEY_BACKSPACE | KEY_DELETE => {
+            let back = code == KEY_BACKSPACE
+            let at = if bare { if back { f.slots[s].ed.prev(caret) } else { f.slots[s].ed.next(caret) } }
+                else if mods == ALT { if back { f.slots[s].ed.word_start(caret) } else { f.slots[s].ed.word_end(caret) } }
+                else { f.line_edge(i, !back).0 }
+            return if f.slots[s].ed.delete_to(at) { .Changed } else { .Moved }
+        }
+        KEY_ENTER => {
+            if !multi || mods != 0 { return .No }
+            f.slots[s].ed.insert("\n")
+            return .Changed
+        }
+        _ => return .No,
+    }
+    f.slots[s].ed.move_to(to, shift)
+    .Moved
+}
+
+/// The run and width input `i` was last laid out with.
+fn Frame.laid<Msg>(f: Frame<Msg>, i: u64) -> (u32, f32) {
+    let li = f.inputs[i].leaf.to_u64()
+    (f.tree.texts[f.tree.nodes[li].text.to_u64()].run, f.tree.boxes[li].w)
+}
+
+/// The start or end of the caret's line on screen, and whether that end is where the line wraps.
+fn Frame.line_edge<Msg>(f: Frame<Msg>, i: u64, end: bool) -> (u64, bool) {
+    let s = f.inputs[i].slot.to_u64()
+    if f.slots[s].ed.text.len() == 0 { return (0, false) }
+    let (run, w) = f.laid(i)
+    let at = f.runs.spot(run, w, f.slots[s].ed.caret, f.slots[s].ed.at_line_end)
+    f.runs.byte_at(run, w, at.line, if end { 1.0e9 } else { -1.0 })
+}
+
+/// Moves the caret a line up or down, keeping its column.
+fn Frame.vertical<Msg>(mut f: Frame<Msg>, i: u64, down: bool, shift: bool) -> Did {
+    let s = f.inputs[i].slot.to_u64()
+    let n = f.slots[s].ed.text.len()
+    if n == 0 { return .Moved }
+    let (run, w) = f.laid(i)
+    let at = f.runs.spot(run, w, f.slots[s].ed.caret, f.slots[s].ed.at_line_end)
+    let last = f.runs.spot(run, w, n, false).line
+    let x = if f.slots[s].ed.goal >= 0.0 { f.slots[s].ed.goal } else { at.x }
+    let (to, wraps): (u64, bool) = if !down && at.line == 0 { (0, false) }
+        else if down && at.line == last { (n, false) }
+        else { f.runs.byte_at(run, w, if down { at.line + 1 } else { at.line - 1 }, x) }
+    f.slots[s].ed.move_to(to, shift)
+    f.slots[s].ed.at_line_end = wraps
+    f.slots[s].ed.goal = x
+    .Moved
+}

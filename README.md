@@ -5,24 +5,28 @@ A GPU-rendered UI library written in [Blood](https://blood-lang.org), modelled o
 core, not a drop-in replacement: see [What's missing](#whats-missing). macOS only.
 
 ```blood
-@derive(Copy, Eq) enum Msg { Add }
-struct State { count: i64 }
+@derive(Copy, Eq) enum Msg { Greet }
+struct State { greeting: str }
+const NAME: u64 = 1
 
 fn draw(s: State, mut f: vein.Frame<Msg>) {
-    f.el(vein.row().size_full().items_center().justify_center().gap(8.0)) { mut f =>
-        f.text("${s.count}")
-        f.el(vein.div().p(8.0).rounded(6.0).bg(vein.rgb(0x3a4150)).hover_bg(vein.rgb(0x4b5468))) { mut f =>
-            f.on_click(.Add)
-            f.text("+")
+    f.el(vein.col().size_full().p(16.0).gap(8.0).text_color(vein.rgb(0xd7dae0))) { mut f =>
+        f.input(NAME, vein.div().p(6.0).border(1.0, vein.rgb(0x3a4150)).focus_border(vein.rgb(0x61afef)), "Your name", .None, .Some(.Greet))
+        f.el(vein.div().p(6.0).rounded(6.0).bg(vein.rgb(0x3a4150)).hover_bg(vein.rgb(0x4b5468))) { mut f =>
+            f.on_click(.Greet)
+            f.text("Greet")
         }
+        f.text(s.greeting)
     }
 }
 
-fn on(mut s: State, move m: Msg) { match m { .Add => s.count += 1 } }
+fn on(mut s: State, mut f: vein.Frame<Msg>, move m: Msg) {
+    match m { .Greet => s.greeting = "Hello, ${f.value(NAME)}" }
+}
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, vein.mac.Host, vein.mac.CoreText } {
-        vein.mac.run<State, Msg>("counter", 400.0, 300.0, State { count: 0 }, draw, on)
+    provide { std.sys.Host, vein.mac.Host, vein.mac.CoreText, vein.mac.Pasteboard } {
+        vein.mac.run<State, Msg>("greeter", 400.0, 300.0, State { greeting: "" }, draw, on)
     }
 }
 ```
@@ -34,6 +38,7 @@ Needs Blood 0.0.23 and the Xcode Command Line Tools.
 ```sh
 blood build vein_demo.main -o target/vein-demo && ./target/vein-demo
 blood test
+mac/test.sh              # the macOS side's keys, input method and clipboard
 bench/parity.sh          # compares layout with gpui; needs Rust
 bench/run.sh             # compares speed with gpui; needs Rust
 ```
@@ -70,10 +75,24 @@ Where the time goes away:
   there's nothing to sort or batch.
 - **Messages, not callbacks.** `on_click` stores a value; nothing is boxed.
 
+These figures are from before text inputs were added, which made a frame of the largest tree take
+1.7% more instructions.
+
+## Input
+
+- `f.focusable(id)` lets an element take the keyboard focus, by click, Tab or `f.focus(id)`.
+  `focus_border` shows it, and Enter or Space presses it if it's clickable.
+- `f.on_key("cmd-k", msg)` binds a key to an element and everything in it. The innermost binding wins,
+  after the keys a focused input edits with. Bindings on the root always count.
+- `f.input(id, ...)` is one line and `f.text_area(id, ...)` several. The frame keeps their text: read it
+  with `f.value(id)`, replace it with `f.set_value(id, text)`. They have the macOS editing keys, undo,
+  copy and paste, selection by pointer, and input methods such as Japanese.
+- Every edit reshapes the input's whole text, so they suit forms and notes, not a code editor.
+
 ## Layout
 
 Same rules as gpui, including where it departs from CSS. `bench/parity.sh [SEED] [TREES]` lays out
-random trees in both and compares every box. Over 9,300 trees (356,410 boxes, seeds 1 to 7) none
+random trees in both and compares every box. Over 11,800 trees (452,722 boxes, seeds 1 to 9) none
 differed by more than 1 pt, the slack allowed for gpui's rounding to device pixels.
 
 Those trees mix rows, columns and blocks with sizes, fractions, limits, flex factors, gaps, padding,
@@ -84,14 +103,15 @@ absolute box pinned on opposite sides. One known difference: vertical margins of
 ## What's missing
 
 - Layout: wrapping, grid, baseline alignment, aspect ratio, reversed directions.
-- Input: keyboard events, focus, text editing, IME, drag and drop. Horizontal scrolling.
+- Input: drag and drop, horizontal scrolling, key-up events, key sequences, right-to-left text in
+  inputs.
 - Drawing: images, SVG, paths, gradients, underlines, opacity, per-corner radii.
-- App: menus (so no ⌘Q), several windows, accessibility, animation. While a window is being
+- App: custom menus, several windows, accessibility, animation. While a window is being
   resized, its content isn't redrawn until the drag ends.
 
 ## Code
 
-- `core/`: tree, layout, text cache, scene, frame. No platform code.
+- `core/`: tree, layout, text cache, scene, frame, text editing. No platform code.
 - `mac/`: window, events, Metal and CoreText (`host.m`), and the app loop.
-- `examples/demo/`: a counter beside a list of 100,000 rows.
+- `examples/demo/`: a form beside a list of 100,000 rows.
 - `bench/`: the speed and layout comparisons with gpui.

@@ -12,7 +12,7 @@ typedef struct { uint32_t font, glyph; float x, y; uint32_t byte; float advance;
 typedef struct { uint32_t w, h; int32_t left, top; uint32_t color; } VeinRaster;
 typedef struct { float ascent, descent; } VeinMetrics;
 enum { INST_SIZE = 64, ATLAS = 2048, FRAMES = 3 };
-enum { EV_DOWN = 1, EV_UP, EV_MOVE, EV_WHEEL, EV_KEY, EV_RESIZE, EV_CLOSE };
+enum { EV_DOWN = 1, EV_UP, EV_MOVE, EV_WHEEL, EV_KEY, EV_RESIZE, EV_CLOSE, EV_TEXT, EV_MARK, EV_UNMARK, EV_ACTIVE };
 
 static NSString *const kShader = @R"MSL(
 #include <metal_stdlib>
@@ -89,11 +89,32 @@ static struct {
     NSWindow *window;
     CAMetalLayer *layer;
     NSMutableArray<NSValue *> *events;
+    // The strings of EV_TEXT and EV_MARK events, which point into it.
+    NSMutableData *text;
+    // The key being offered to the input method, until it's sent on as EV_KEY.
+    NSEvent *key;
+    // The focused input as of the last frame, for the input method. Offsets are UTF-16.
+    BOOL typing;
+    float caret_x, caret_y, caret_h;
+    NSUInteger sel_from, sel_to, mark_at, mark_len;
 } G;
 
 static void push(VeinEvent e) { [G.events addObject:[NSValue valueWithBytes:&e objCType:@encode(VeinEvent)]]; }
 
-@interface VeinView : NSView <NSWindowDelegate>
+// `at` is what to replace, and `sel` the selection within a marked string.
+static void push_text(uint32_t kind, id string, NSRange at, NSRange sel) {
+    NSString *s = [string isKindOfClass:NSAttributedString.class] ? [string string] : string;
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+    BOOL named = at.location != NSNotFound;
+    NSUInteger from = MIN(sel.location, s.length), to = MIN(from + sel.length, s.length);
+    push((VeinEvent){ .kind = kind, .x = named ? (float)at.location : -1, .y = named ? (float)NSMaxRange(at) : -1,
+        .dx = [[s substringToIndex:from] lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+        .dy = [[s substringToIndex:to] lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+        .code = (uint32_t)G.text.length, .pad = (uint32_t)d.length });
+    [G.text appendData:d];
+}
+
+@interface VeinView : NSView <NSWindowDelegate, NSTextInputClient>
 @end
 @implementation VeinView
 - (BOOL)isFlipped { return YES; }
@@ -108,7 +129,8 @@ static void push(VeinEvent e) { [G.events addObject:[NSValue valueWithBytes:&e o
 }
 - (void)send:(uint32_t)kind event:(NSEvent *)e {
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
-    push((VeinEvent){ .kind = kind, .mods = (uint32_t)(e.modifierFlags >> 16), .x = p.x, .y = p.y });
+    push((VeinEvent){ .kind = kind, .mods = (uint32_t)(e.modifierFlags >> 16) & 30, .x = p.x, .y = p.y,
+        .code = kind == EV_DOWN ? (uint32_t)e.clickCount : 0 });
 }
 - (void)mouseDown:(NSEvent *)e { [self send:EV_DOWN event:e]; }
 - (void)mouseUp:(NSEvent *)e { [self send:EV_UP event:e]; }
@@ -120,10 +142,66 @@ static void push(VeinEvent e) { [G.events addObject:[NSValue valueWithBytes:&e o
     float k = e.hasPreciseScrollingDeltas ? 1 : 16;
     push((VeinEvent){ .kind = EV_WHEEL, .x = p.x, .y = p.y, .dx = -e.scrollingDeltaX * k, .dy = -e.scrollingDeltaY * k });
 }
-- (void)keyDown:(NSEvent *)e {
+- (void)sendKey:(NSEvent *)e {
     NSString *s = e.charactersIgnoringModifiers;
-    push((VeinEvent){ .kind = EV_KEY, .mods = (uint32_t)(e.modifierFlags >> 16), .code = s.length ? [s characterAtIndex:0] : 0 });
+    if (!s.length) return;
+    uint32_t c = [s characterAtIndex:0];
+    // That still has Shift applied. Undo it, except for arrows and the like, which come out as raw codes.
+    if (c > ' ' && c != NSDeleteCharacter && c < 0xf700) {
+        NSString *plain = [e charactersByApplyingModifiers:0];
+        c = [plain.length ? plain : s.lowercaseString characterAtIndex:0];
+    }
+    if (c == NSBackTabCharacter) c = '\t';
+    if (c == NSEnterCharacter) c = '\r';
+    push((VeinEvent){ .kind = EV_KEY, .mods = (uint32_t)(e.modifierFlags >> 16) & 30, .code = c });
 }
+// While an input has the focus the input method sees keys first. What it doesn't turn into text
+// comes back through doCommandBySelector:.
+- (void)keyDown:(NSEvent *)e {
+    if (!G.typing) { [self sendKey:e]; return; }
+    G.key = e;
+    BOOL took = [self.inputContext handleEvent:e];
+    if (!took && G.key) [self sendKey:e];
+    G.key = nil;
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)e {
+    if (!(e.modifierFlags & NSEventModifierFlagCommand) || G.mark_len) return NO;
+    if (![NSApp.mainMenu performKeyEquivalent:e]) [self sendKey:e];
+    return YES;
+}
+- (void)doCommandBySelector:(SEL)s {
+    if (G.key) [self sendKey:G.key];
+    G.key = nil;
+}
+- (void)insertText:(id)s replacementRange:(NSRange)at {
+    G.key = nil;
+    G.mark_len = 0;
+    push_text(EV_TEXT, s, at, NSMakeRange(0, 0));
+}
+- (void)setMarkedText:(id)s selectedRange:(NSRange)sel replacementRange:(NSRange)at {
+    G.key = nil;
+    if (!G.mark_len) G.mark_at = at.location != NSNotFound ? at.location : G.sel_from;
+    G.mark_len = [s length];
+    push_text(EV_MARK, s, at, sel);
+}
+- (void)unmarkText {
+    if (!G.mark_len) return;
+    G.mark_len = 0;
+    push((VeinEvent){ .kind = EV_UNMARK });
+}
+- (BOOL)hasMarkedText { return G.mark_len > 0; }
+- (NSRange)markedRange { return G.mark_len ? NSMakeRange(G.mark_at, G.mark_len) : NSMakeRange(NSNotFound, 0); }
+- (NSRange)selectedRange { return G.typing ? NSMakeRange(G.sel_from, G.sel_to - G.sel_from) : NSMakeRange(NSNotFound, 0); }
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)out { return nil; }
+- (NSUInteger)characterIndexForPoint:(NSPoint)p { return NSNotFound; }
+- (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)out {
+    NSRect caret = NSMakeRect(G.caret_x, G.caret_y, 1, G.caret_h);
+    return [self.window convertRectToScreen:[self convertRect:caret toView:nil]];
+}
+- (void)windowDidBecomeKey:(NSNotification *)n { push((VeinEvent){ .kind = EV_ACTIVE, .code = 1 }); }
+- (void)windowDidResignKey:(NSNotification *)n { push((VeinEvent){ .kind = EV_ACTIVE }); }
+- (void)quit:(id)sender { push((VeinEvent){ .kind = EV_CLOSE }); }
 - (void)resized {
     CGFloat scale = self.window.backingScaleFactor;
     G.layer.contentsScale = scale;
@@ -138,6 +216,7 @@ static void push(VeinEvent e) { [G.events addObject:[NSValue valueWithBytes:&e o
 static BOOL gpu_init(void) {
     if (G.device) return YES;
     G.events = [NSMutableArray new];
+    G.text = [NSMutableData data];
     G.device = MTLCreateSystemDefaultDevice();
     if (!G.device) return NO;
     G.queue = [G.device newCommandQueue];
@@ -164,6 +243,22 @@ static BOOL gpu_init(void) {
     return YES;
 }
 
+static NSMenuItem *item(NSMenu *m, NSString *title, SEL action, NSString *key) {
+    return [m addItemWithTitle:title action:action keyEquivalent:key];
+}
+
+static void add_menus(NSString *name, VeinView *view) {
+    NSMenu *bar = [NSMenu new], *app = [NSMenu new], *window = [[NSMenu alloc] initWithTitle:@"Window"];
+    item(app, [@"Hide " stringByAppendingString:name], @selector(hide:), @"h");
+    [app addItem:NSMenuItem.separatorItem];
+    item(app, [@"Quit " stringByAppendingString:name], @selector(quit:), @"q").target = view;
+    item(window, @"Close", @selector(performClose:), @"w");
+    item(window, @"Minimize", @selector(performMiniaturize:), @"m");
+    item(bar, name, nil, @"").submenu = app;
+    item(bar, @"Window", nil, @"").submenu = window;
+    NSApp.mainMenu = bar;
+}
+
 uint32_t vein_open(float w, float h, const uint8_t *title, size_t len) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -181,6 +276,7 @@ uint32_t vein_open(float w, float h, const uint8_t *title, size_t len) {
         view.wantsLayer = YES;
         G.window.contentView = view;
         G.window.delegate = view;
+        add_menus(G.window.title, view);
         [G.window makeFirstResponder:view];
         [G.window center];
         [G.window makeKeyAndOrderFront:nil];
@@ -201,15 +297,58 @@ void vein_size(float *out) {
 
 uint32_t vein_poll(VeinEvent *out, size_t cap, uint32_t wait_ms) {
     @autoreleasepool {
+        if (!G.events.count) G.text.length = 0;
         NSDate *until = wait_ms && !G.events.count ? [NSDate dateWithTimeIntervalSinceNow:wait_ms / 1000.0] : NSDate.distantPast;
         for (NSEvent *e; (e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES]);) {
             [NSApp sendEvent:e];
+            // The input method asks about the text as it handles a key, so each key waits for a frame
+            // that shows the one before.
+            if (e.type == NSEventTypeKeyDown) break;
             until = NSDate.distantPast;
         }
         uint32_t n = (uint32_t)MIN(cap, G.events.count);
         for (uint32_t i = 0; i < n; i++) [G.events[i] getValue:&out[i] size:sizeof(VeinEvent)];
         [G.events removeObjectsInRange:NSMakeRange(0, n)];
         return n;
+    }
+}
+
+// Copies the text that EV_TEXT and EV_MARK events point into, if it fits; returns its length.
+size_t vein_text(uint8_t *out, size_t cap) {
+    if (G.text.length <= cap) memcpy(out, G.text.bytes, G.text.length);
+    return G.text.length;
+}
+
+// Tells the input method about the focused input as last drawn.
+void vein_ime(uint32_t typing, uint32_t marked, float x, float y, float h, uint32_t from, uint32_t to) {
+    @autoreleasepool {
+        G.typing = typing;
+        G.caret_x = x; G.caret_y = y; G.caret_h = h;
+        G.sel_from = from; G.sel_to = to;
+        if (!marked && G.mark_len) {
+            G.mark_len = 0;
+            [G.window.contentView.inputContext discardMarkedText];
+        }
+        if (typing) [G.window.contentView.inputContext invalidateCharacterCoordinates];
+    }
+}
+
+void vein_cursor(uint32_t text) { @autoreleasepool { [(text ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set]; } }
+
+void vein_copy(const uint8_t *text, size_t len) {
+    @autoreleasepool {
+        NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        if (!s) return;
+        [NSPasteboard.generalPasteboard clearContents];
+        [NSPasteboard.generalPasteboard setString:s forType:NSPasteboardTypeString];
+    }
+}
+
+size_t vein_paste(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *d = [[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
+        if (d.length <= cap) memcpy(out, d.bytes, d.length);
+        return d.length;
     }
 }
 

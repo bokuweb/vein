@@ -57,7 +57,16 @@ pub struct TextLeaf {
     len: u32
     run: u32 = 0
     lines: u32 = 1
+    /// The input whose text this is, as an index into `Frame.inputs`, or `NONE`.
+    input: u32 = NONE
+    /// What to paint around it, in `Tree.decos`.
+    deco_from: u32 = 0
+    deco_to: u32 = 0
 }
+
+/// A plain rectangle painted behind or over text: a selection, a caret or an underline.
+@derive(Copy)
+pub struct Deco { x: f32, y: f32, w: f32, h: f32, color: Color, over: bool }
 
 pub struct Tree {
     nodes: Vec<Node>
@@ -69,13 +78,14 @@ pub struct Tree {
     open: Vec<u32>
     /// Scroll offsets by id, with the last content and viewport heights they were clamped to.
     scrolls: Vec<Scroll>
+    decos: Vec<Deco>
 }
 
 @derive(Copy)
 pub struct Scroll { id: u64, y: f32 = 0.0, content: f32 = 0.0, view: f32 = 0.0 }
 
 pub fn Tree.new() -> Tree {
-    Tree { nodes: [], styles: [], boxes: [], texts: [], bytes: [], open: [], scrolls: [] }
+    Tree { nodes: [], styles: [], boxes: [], texts: [], bytes: [], open: [], scrolls: [], decos: [] }
 }
 
 pub fn Tree.clear(mut t: Tree) {

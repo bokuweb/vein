@@ -1,36 +1,44 @@
-/// A counter next to a list of 100,000 rows. Rows can be scrolled, hovered and selected.
+/// A form next to a list of 100,000 rows. Rows can be scrolled, hovered, selected and renamed; Tab
+/// moves between the inputs and ⌘F goes to the first.
 namespace vein_demo
 
 @derive(Copy, Eq)
-enum Msg { Add(i64), Select(u64) }
+enum Msg { Find, Go, Rename, Clear, Select(u64) }
 
-struct State { count: i64, selected: Option<u64> }
+struct State { selected: Option<u64>, names: Map<u64, str> }
 
 const ROWS: u64 = 100000
 const LIST: u64 = 1
+const GO: u64 = 2
+const NAME: u64 = 3
+const NOTES: u64 = 4
+const RENAME: u64 = 5
 const INK: u32 = 0xd7dae0
 const DIM: u32 = 0x8b93a1
 
-fn button(mut f: vein.Frame<Msg>, label: str, move msg: Msg) {
-    let s = vein.row().flex_1().h(32.0).items_center().justify_center().rounded(6.0)
-        .bg(vein.rgb(0x3a4150)).hover_bg(vein.rgb(0x4b5468))
-    f.el(s) { mut f =>
-        f.on_click(msg)
-        f.text(label)
-    }
+fn field(s: vein.Style) -> vein.Style {
+    s.px(8.0).py(6.0).rounded(6.0).bg(vein.rgb(0x1b1e23)).border(1.0, vein.rgb(0x3a4150)).focus_border(vein.rgb(0x61afef))
+}
+
+fn label(mut f: vein.Frame<Msg>, text: str) {
+    f.el(vein.div().text_color(vein.rgb(DIM)).text_size(11.0).line_height(16.0)) { mut f => f.text(text) }
 }
 
 fn side(s: State, mut f: vein.Frame<Msg>) {
-    f.el(vein.col().w(220.0).flex_none().gap(12.0).p(16.0).bg(vein.rgb(0x21252b))) { mut f =>
+    f.el(vein.col().w(240.0).flex_none().gap(8.0).p(16.0).bg(vein.rgb(0x21252b))) { mut f =>
         f.el(vein.div().text_size(20.0).line_height(28.0).weight(700)) { mut f => f.text("vein") }
-        f.el(vein.div().text_color(vein.rgb(DIM))) { mut f =>
-            f.text("Text wraps to the width it is given, so this paragraph takes several lines. 日本語も表示できます 🎉")
+        label(mut f, "Go to row (⌘F)")
+        f.input(GO, field(vein.div()), "42", .None, .Some(.Go))
+        label(mut f, "Name for the selected row")
+        f.input(NAME, field(vein.div()), "日本語も入力できます", .None, .Some(.Rename))
+        f.el(vein.row().h(32.0).items_center().justify_center().rounded(6.0).border(1.0, vein.rgb(0x3a4150))
+            .focus_border(vein.rgb(0x61afef)).bg(vein.rgb(0x3a4150)).hover_bg(vein.rgb(0x4b5468))) { mut f =>
+            f.focusable(RENAME)
+            f.on_click(.Rename)
+            f.text(if s.selected is .Some(i) { "Rename row $i" } else { "Select a row first" })
         }
-        f.el(vein.row().justify_center().text_size(36.0).line_height(48.0)) { mut f => f.text("${s.count}") }
-        f.el(vein.row().gap(8.0)) { mut f =>
-            button(mut f, "−", .Add(-1))
-            button(mut f, "+", .Add(1))
-        }
+        label(mut f, "Notes")
+        f.text_area(NOTES, field(vein.div()).min_h(72.0).max_h(200.0), "Wraps, and grows as you type")
     }
 }
 
@@ -41,28 +49,41 @@ fn item(s: State, mut f: vein.Frame<Msg>, i: u64) {
     f.el(if on { r } else { r.hover_bg(vein.rgb(0x3a4150)) }) { mut f =>
         f.on_click(.Select(i))
         f.leaf(vein.div().size(10.0).flex_none().rounded(5.0).bg(vein.rgb(if i % 3 == 0 { 0x98c379 } else { 0x61afef })))
-        f.el(vein.div().flex_1()) { mut f => f.text("Row $i") }
+        f.el(vein.div().flex_1()) { mut f =>
+            if s.names.lookup(i) is .Some(name) { f.text(name) } else { f.text("Row $i") }
+        }
         f.el(vein.div().text_color(vein.rgb(DIM))) { mut f => f.text(if on { "selected" } else { "" }) }
     }
 }
 
 fn draw(s: State, mut f: vein.Frame<Msg>) {
     f.el(vein.row().size_full().bg(vein.rgb(0x282c34)).text_size(13.0).line_height(20.0).text_color(vein.rgb(INK))) { mut f =>
+        f.on_key("cmd-f", .Find)
+        f.on_key("escape", .Clear)
         side(s, mut f)
         f.uniform_list(vein.col().flex_1().scroll_y(LIST), ROWS, 28.0) { mut f, i => item(s, mut f, i) }
     }
 }
 
-fn on(mut s: State, move m: Msg) {
+fn on(mut s: State, mut f: vein.Frame<Msg>, move m: Msg) {
     match m {
-        .Add(n) => s.count += n,
+        .Find => f.focus(GO),
+        .Go => {
+            let i = std.num.parse_u64(f.value(GO)) ?? ROWS
+            if i < ROWS {
+                s.selected = .Some(i)
+                f.scroll_to(LIST, i.to_f32() * 28.0)
+            }
+        }
+        .Rename => if s.selected is .Some(i) { s.names.insert(i, f.value(NAME)) },
+        .Clear => s.selected = .None,
         .Select(i) => s.selected = if s.selected is .Some(k) && k == i { .None } else { .Some(i) },
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, vein.mac.Host, vein.mac.CoreText } {
-        let state = State { count: 0, selected: .None }
+    provide { std.sys.Host, vein.mac.Host, vein.mac.CoreText, vein.mac.Pasteboard } {
+        let state = State { selected: .None, names: Map.new<u64, str>() }
         let args = std.os.args()
         // `vein-demo out.png` draws one frame to a file, with no window.
         if args.len() > 0 { return if vein.mac.snapshot<State, Msg>(args[0], 800.0, 560.0, 2.0, state, draw) { 0 } else { 1 } }
